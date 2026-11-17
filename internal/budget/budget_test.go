@@ -1,0 +1,447 @@
+package budget
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+)
+
+const proTier = `
+      pro:
+        rate: {requests: 1000, per: 1s, burst: 1000}
+        daily_cap: "0.1"
+        monthly_cap: "10"
+        completion_tokens: {default: 500, max: 1000}
+        models: [small, big]`
+
+// small costs 1000 nano-dollars per input token and 2000 per output token, so the free
+// tier's default demand of 100 input tokens reserves 300,000 and its daily cap fits 10.
+const redisPolicyHead = `
+models:
+  small: {input: "1", cached_input: "0.5", output: "2"}
+  big: {input: "10", output: "20"}
+apps:
+  locy:
+    default_tier: slow
+    tiers:
+      slow:
+        rate: {requests: 5, per: 1s, burst: 3}
+        daily_cap: "1"
+        monthly_cap: "1"
+        completion_tokens: {default: 100, max: 100}
+        models: [small]
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 1000, per: 1s, burst: 1000}
+        daily_cap: "0.003"
+        monthly_cap: "1"
+        completion_tokens: {default: 100, max: 100}
+        models: [small]`
+
+const (
+	freeAmount   = 100*1000 + 100*2000
+	freeDailyCap = 3_000_000
+)
+
+var small = Demand{Model: "small", InputTokens: 100}
+
+var noon = time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+
+var container struct {
+	once sync.Once
+	c    *tcredis.RedisContainer
+	addr string
+	err  error
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if container.c != nil {
+		container.c.Terminate(context.Background())
+	}
+	os.Exit(code)
+}
+
+func newClient(t *testing.T) *redis.Client {
+	t.Helper()
+	container.once.Do(func() {
+		ctx := context.Background()
+		container.c, container.err = tcredis.Run(ctx, "redis:7.4")
+		if container.err == nil {
+			container.addr, container.err = container.c.ConnectionString(ctx)
+		}
+	})
+	if container.err != nil {
+		t.Fatal(container.err)
+	}
+	opt, err := redis.ParseURL(container.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := redis.NewClient(opt)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+type fakeClock struct{ ns atomic.Int64 }
+
+func clockAt(t time.Time) *fakeClock {
+	c := &fakeClock{}
+	c.set(t)
+	return c
+}
+func (c *fakeClock) set(t time.Time) { c.ns.Store(t.UnixNano()) }
+func (c *fakeClock) now() time.Time  { return time.Unix(0, c.ns.Load()).UTC() }
+
+func newBudget(t *testing.T, rdb redis.Scripter, yaml string, clock *fakeClock) *Budget {
+	t.Helper()
+	return New(Config{Redis: rdb, Policy: mustPolicy(t, yaml), Now: clock.now})
+}
+
+// counter reads a period counter, failing the test when it doesn't exist.
+func counter(t *testing.T, rdb *redis.Client, key string) int64 {
+	t.Helper()
+	n, err := rdb.Get(context.Background(), key).Int64()
+	if err != nil {
+		t.Fatalf("GET %s: %v", key, err)
+	}
+	return n
+}
+
+// account is unique per call, so runs sharing the container never share counters.
+func account(t *testing.T, app string) Account {
+	return Account{App: app, User: fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())}
+}
+
+// docKey is the key layout from docs/design/m3-budgets.md.
+func docKey(a Account, suffix string) string {
+	return fmt.Sprintf("alw:{%s:%s}:%s", a.App, a.User, suffix)
+}
+
+func mustAdmit(t *testing.T, b *Budget, acct Account, d Demand) *Hold {
+	t.Helper()
+	h, err := b.Admit(context.Background(), acct, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func wantRefusal(t *testing.T, err error, kind RefusalKind) *Refusal {
+	t.Helper()
+	var r *Refusal
+	if !errors.As(err, &r) || r.Kind != kind {
+		t.Fatalf("got %v, want a %s refusal", err, kind)
+	}
+	return r
+}
+
+func TestContention_100ParallelAtEdge(t *testing.T) {
+	ctx := context.Background()
+	clock := clockAt(noon)
+	var budgets []*Budget
+	for range 3 {
+		budgets = append(budgets, newBudget(t, newClient(t), redisPolicyHead, clock))
+	}
+	acct := account(t, "riven")
+	dayKey := docKey(acct, "d:2026-11-17")
+	reader := newClient(t)
+
+	var peak int64
+	stop := make(chan struct{})
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if n, err := reader.Get(ctx, dayKey).Int64(); err == nil {
+				peak = max(peak, n)
+			}
+		}
+	}()
+
+	var (
+		mu       sync.Mutex
+		admitted = map[int]*Hold{}
+		refused  []*Refusal
+		ready    sync.WaitGroup
+		done     sync.WaitGroup
+	)
+	start := make(chan struct{})
+	for i := range 100 {
+		ready.Add(1)
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			h, err := budgets[i%3].Admit(ctx, acct, small)
+			mu.Lock()
+			defer mu.Unlock()
+			var r *Refusal
+			switch {
+			case err == nil:
+				admitted[i] = h
+			case errors.As(err, &r):
+				refused = append(refused, r)
+			default:
+				t.Error(err)
+			}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+	close(stop)
+	<-polled
+
+	if len(admitted) != 10 || len(refused) != 90 {
+		t.Fatalf("admitted %d and refused %d, want 10 and 90", len(admitted), len(refused))
+	}
+	for _, r := range refused {
+		if r.Kind != DayCap || r.RetryAfter != 12*time.Hour {
+			t.Fatalf("refusal %+v, want day cap with 12h until UTC midnight", r)
+		}
+	}
+	if peak > freeDailyCap {
+		t.Fatalf("poller saw the day counter at %d, above the cap %d", peak, freeDailyCap)
+	}
+	if got := counter(t, reader, dayKey); got != freeDailyCap {
+		t.Fatalf("day counter after admission %d, want %d", got, freeDailyCap)
+	}
+
+	var want int64
+	for i, h := range admitted {
+		u := Usage{Input: int64(i), CachedInput: 3, Output: int64(i % 7)}
+		want += int64(i)*1000 + 3*500 + int64(i%7)*2000
+		if err := h.Settle(ctx, Actual(u)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := counter(t, reader, dayKey); got != want {
+		t.Fatalf("day counter after settling %d, want the sum of actual costs %d", got, want)
+	}
+	if got := counter(t, reader, docKey(acct, "m:2026-11")); got != want {
+		t.Fatalf("month counter after settling %d, want %d", got, want)
+	}
+}
+
+func TestSettle(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	b := newBudget(t, rdb, redisPolicyHead, clockAt(noon))
+	settled := func(t *testing.T, c Charge) (int64, error) {
+		acct := account(t, "riven")
+		err := mustAdmit(t, b, acct, small).Settle(ctx, c)
+		return counter(t, rdb, docKey(acct, "d:2026-11-17")), err
+	}
+
+	t.Run("actual, then repeats change nothing", func(t *testing.T) {
+		acct := account(t, "riven")
+		h := mustAdmit(t, b, acct, small)
+		for _, c := range []Charge{Actual(Usage{Output: 10}), Actual(Usage{Output: 50}), Nothing(), Reserved()} {
+			if err := h.Settle(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 20_000 {
+				t.Fatalf("day counter %d after %+v, want the first settle's 20000", got, c)
+			}
+		}
+	})
+	t.Run("nothing refunds", func(t *testing.T) {
+		if got, err := settled(t, Nothing()); err != nil || got != 0 {
+			t.Fatalf("counter %d, err %v, want 0", got, err)
+		}
+	})
+	t.Run("reserved keeps the reservation", func(t *testing.T) {
+		if got, err := settled(t, Reserved()); err != nil || got != freeAmount {
+			t.Fatalf("counter %d, err %v, want %d", got, err, freeAmount)
+		}
+	})
+	t.Run("bound violation charges the excess and reports it", func(t *testing.T) {
+		got, err := settled(t, Actual(Usage{Output: 1000}))
+		if !errors.Is(err, ErrBoundViolated) || got != 2_000_000 {
+			t.Fatalf("counter %d, err %v, want 2000000 and ErrBoundViolated", got, err)
+		}
+	})
+	t.Run("after expiry keeps the full charge", func(t *testing.T) {
+		short := New(Config{Redis: rdb, Policy: b.policy, HoldTTL: 50 * time.Millisecond, Now: b.now})
+		acct := account(t, "riven")
+		h := mustAdmit(t, short, acct, small)
+		time.Sleep(200 * time.Millisecond)
+		if err := h.Settle(ctx, Nothing()); err != nil {
+			t.Fatal(err)
+		}
+		if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+			t.Fatalf("counter %d, want the full reservation %d", got, freeAmount)
+		}
+	})
+}
+
+func TestSetTier(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	clock := clockAt(noon)
+	b := newBudget(t, rdb, redisPolicyHead+proTier, clock)
+
+	t.Run("newer applies, older and equal return the winner", func(t *testing.T) {
+		acct := account(t, "riven")
+		for _, step := range []struct {
+			push TierPush
+			want TierState
+		}{
+			{TierPush{"pro", 10}, TierState{"pro", 10, true}},
+			{TierPush{"free", 5}, TierState{"pro", 10, false}},
+			{TierPush{"free", 10}, TierState{"pro", 10, false}},
+			{TierPush{"free", 11}, TierState{"free", 11, true}},
+		} {
+			got, err := b.SetTier(ctx, acct, step.push)
+			if err != nil || got != step.want {
+				t.Fatalf("push %+v: got %+v, %v, want %+v", step.push, got, err, step.want)
+			}
+		}
+	})
+	t.Run("invalid pushes are rejected", func(t *testing.T) {
+		acct := account(t, "riven")
+		if _, err := b.SetTier(ctx, acct, TierPush{"gold", 1}); !errors.Is(err, ErrUnknownTier) {
+			t.Errorf("unknown tier: got %v", err)
+		}
+		if _, err := b.SetTier(ctx, acct, TierPush{"slow", 1}); !errors.Is(err, ErrUnknownTier) {
+			t.Errorf("another app's tier: got %v", err)
+		}
+		if _, err := b.SetTier(ctx, acct, TierPush{"pro", 0}); !errors.Is(err, ErrInvalidVersion) {
+			t.Errorf("version 0: got %v", err)
+		}
+	})
+	t.Run("admission uses the pushed tier", func(t *testing.T) {
+		acct := account(t, "riven")
+		large := Demand{Model: "small", InputTokens: 5000}
+		_, err := b.Admit(ctx, acct, large)
+		wantRefusal(t, err, ExceedsPeriod)
+		_, err = b.Admit(ctx, acct, Demand{Model: "big"})
+		wantRefusal(t, err, ModelNotInTier)
+
+		if _, err := b.SetTier(ctx, acct, TierPush{"pro", 1}); err != nil {
+			t.Fatal(err)
+		}
+		if h := mustAdmit(t, b, acct, large); h.MaxOutputTokens() != 500 {
+			t.Fatalf("max output %d, want pro's default 500", h.MaxOutputTokens())
+		}
+		mustAdmit(t, b, acct, Demand{Model: "big"})
+		if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 5000*1000+500*2000+500*20_000 {
+			t.Fatalf("day counter %d, want both pro reservations", got)
+		}
+	})
+	t.Run("a stored tier missing from the config falls back to the default", func(t *testing.T) {
+		acct := account(t, "riven")
+		if _, err := b.SetTier(ctx, acct, TierPush{"pro", 1}); err != nil {
+			t.Fatal(err)
+		}
+		withoutPro := newBudget(t, rdb, redisPolicyHead, clock)
+		if h := mustAdmit(t, withoutPro, acct, small); h.MaxOutputTokens() != 100 {
+			t.Fatalf("max output %d, want free's 100", h.MaxOutputTokens())
+		}
+	})
+}
+
+func TestRate_BurstThenOneSlotPerInterval(t *testing.T) {
+	ctx := context.Background()
+	b := newBudget(t, newClient(t), redisPolicyHead, clockAt(noon))
+	acct := account(t, "locy")
+	for range 3 {
+		mustAdmit(t, b, acct, small)
+	}
+	var wait time.Duration
+	for range 10 {
+		_, err := b.Admit(ctx, acct, small)
+		wait = wantRefusal(t, err, RateLimited).RetryAfter
+		if wait <= 0 || wait > 200*time.Millisecond {
+			t.Fatalf("retry after %s, want within one 200ms interval", wait)
+		}
+	}
+	time.Sleep(wait + 20*time.Millisecond)
+	mustAdmit(t, b, acct, small)
+	_, err := b.Admit(ctx, acct, small)
+	wantRefusal(t, err, RateLimited)
+}
+
+func TestSettle_AcrossMidnightUsesTheAdmissionPeriod(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	clock := clockAt(time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC))
+	b := newBudget(t, rdb, redisPolicyHead, clock)
+	acct := account(t, "riven")
+
+	h := mustAdmit(t, b, acct, small)
+	clock.set(time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC))
+	if err := h.Settle(ctx, Actual(Usage{Output: 7})); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"d:2026-11-30", "m:2026-11"} {
+		if got := counter(t, rdb, docKey(acct, key)); got != 14_000 {
+			t.Fatalf("%s %d, want the actual cost 14000", key, got)
+		}
+	}
+	for _, key := range []string{"d:2026-12-01", "m:2026-12"} {
+		if n, _ := rdb.Exists(ctx, docKey(acct, key)).Result(); n != 0 {
+			t.Fatalf("%s exists, want the settle to leave the new period alone", key)
+		}
+	}
+}
+
+func TestAdmit_RetryAfterAmbiguousFailureChargesOnce(t *testing.T) {
+	rdb := newClient(t)
+	var evals atomic.Int64
+	flaky := newClient(t)
+	flaky.AddHook(failFirstEval{&evals})
+	b := newBudget(t, flaky, redisPolicyHead, clockAt(noon))
+	acct := account(t, "riven")
+
+	mustAdmit(t, b, acct, small)
+	if evals.Load() != 2 {
+		t.Fatalf("reserve succeeded %d times in Redis, want the ambiguous attempt and one retry", evals.Load())
+	}
+	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+		t.Fatalf("day counter %d, want one reservation %d", got, freeAmount)
+	}
+	mustAdmit(t, b, acct, small)
+	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 2*freeAmount {
+		t.Fatalf("day counter %d, want a second hold to charge again", got)
+	}
+}
+
+// failFirstEval lets the first script call succeed in Redis, then reports a network error, the
+// way a connection that drops after the write looks to the caller.
+type failFirstEval struct{ n *atomic.Int64 }
+
+func (f failFirstEval) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (f failFirstEval) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (f failFirstEval) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if name := cmd.Name(); err != nil || (name != "evalsha" && name != "eval") {
+			return err
+		}
+		if f.n.Add(1) == 1 {
+			err = fmt.Errorf("read tcp: connection reset by peer")
+			cmd.SetErr(err)
+		}
+		return err
+	}
+}
