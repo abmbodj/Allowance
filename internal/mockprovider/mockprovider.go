@@ -96,6 +96,12 @@ func chatCompletions(cfg Config, w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "model is required")
 		return
 	}
+	for name, v := range map[string]*int{"max_completion_tokens": req.MaxCompletionTokens, "max_tokens": req.MaxTokens} {
+		if v != nil && *v < 0 {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid '%s': integer below minimum value. Expected a value >= 0, but got %d instead.", name, *v))
+			return
+		}
+	}
 
 	n, finish := cfg.Chunks, "stop"
 	limit := req.MaxCompletionTokens

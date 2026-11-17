@@ -37,3 +37,27 @@ func TestMaxCompletionTokensTruncates(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestNegativeTokenLimitRejected(t *testing.T) {
+	srv := httptest.NewServer(mockprovider.New(mockprovider.Config{Chunks: 5}))
+	defer srv.Close()
+
+	for _, field := range []string{"max_completion_tokens", "max_tokens"} {
+		t.Run(field, func(t *testing.T) {
+			resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+				strings.NewReader(`{"model":"m","messages":[],"`+field+`":-1}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			var got struct{ Error struct{ Type string } }
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusBadRequest || got.Error.Type != "invalid_request_error" {
+				t.Fatalf("status = %d, error type = %q", resp.StatusCode, got.Error.Type)
+			}
+		})
+	}
+}
