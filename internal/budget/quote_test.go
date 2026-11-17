@@ -78,7 +78,7 @@ func TestQuote_RowsForEveryTier(t *testing.T) {
 
 func TestQuote_Rejects(t *testing.T) {
 	p := mustPolicy(t, testPolicy)
-	if _, err := p.quote("locy", Demand{Model: "gpt-5.4-mini"}); !errors.Is(err, errUnknownApp) {
+	if _, err := p.quote("locy", Demand{Model: "gpt-5.4-mini"}); !errors.Is(err, ErrUnknownApp) {
 		t.Errorf("unknown app: got %v", err)
 	}
 	for _, d := range []Demand{

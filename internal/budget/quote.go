@@ -38,13 +38,14 @@ type quote struct {
 	maxOut int64
 }
 
-var errUnknownApp = errors.New("budget: unknown app")
+// ErrUnknownApp means the policy has no entry for the app, a configuration error.
+var ErrUnknownApp = errors.New("budget: unknown app")
 
 // quote prices d under every tier of the app, in a stable order.
 func (p *Policy) quote(appName string, d Demand) ([]quote, error) {
 	a, ok := p.apps[appName]
 	if !ok {
-		return nil, fmt.Errorf("%w %q", errUnknownApp, appName)
+		return nil, fmt.Errorf("%w %q", ErrUnknownApp, appName)
 	}
 	if d.InputTokens < 0 || d.N < 0 || (d.MaxOutputTokens != nil && *d.MaxOutputTokens < 0) {
 		return nil, fmt.Errorf("budget: negative token count or choice count in %+v", d)

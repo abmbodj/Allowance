@@ -243,7 +243,7 @@ var (
 func (b *Budget) SetTier(ctx context.Context, acct Account, p TierPush) (TierState, error) {
 	a, ok := b.policy.apps[acct.App]
 	if !ok {
-		return TierState{}, fmt.Errorf("%w %q", errUnknownApp, acct.App)
+		return TierState{}, fmt.Errorf("%w %q", ErrUnknownApp, acct.App)
 	}
 	known := false
 	for _, t := range a.tiers {

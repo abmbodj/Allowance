@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -15,9 +16,16 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/abmbodj/allowance/internal/budget"
+	"github.com/abmbodj/allowance/internal/openai"
 )
 
 const maxBodyBytes = 20 << 20
+
+// requestLifetime bounds an upstream request, which outlives a departed client.
+// budget.DefaultHoldTTL is sized from it.
+const requestLifetime = 15 * time.Minute
 
 type Caller struct {
 	App       string
@@ -32,6 +40,9 @@ type Config struct {
 	AppKeys map[string]string
 	// BodyReadTimeout bounds reading the request body. Zero means 30 seconds.
 	BodyReadTimeout time.Duration
+	// Budget caps each end user's spend under Policy. Nil forwards requests unmetered.
+	Budget *budget.Budget
+	Policy *budget.Policy
 }
 
 type appKey struct {
@@ -45,6 +56,8 @@ type gateway struct {
 	appKeys         []appKey
 	bodyReadTimeout time.Duration
 	client          *http.Client
+	budget          *budget.Budget
+	policy          *budget.Policy
 }
 
 func New(cfg Config) http.Handler {
@@ -52,6 +65,8 @@ func New(cfg Config) http.Handler {
 		completionsURL:  strings.TrimRight(cfg.UpstreamBaseURL, "/") + "/v1/chat/completions",
 		upstreamKey:     cfg.UpstreamKey,
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
+		budget:          cfg.Budget,
+		policy:          cfg.Policy,
 		client: &http.Client{
 			Transport: newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -87,10 +102,25 @@ func newTransport() *http.Transport {
 var endUserIDPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,128}$`)
 
 func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
+	app, apiErr := g.authenticateApp(r)
+	if apiErr != nil {
+		return Caller{}, apiErr
+	}
+	user := r.Header.Get("X-End-User-ID")
+	if user == "" {
+		return Caller{}, errMissingUser
+	}
+	if !endUserIDPattern.MatchString(user) {
+		return Caller{}, errInvalidUser
+	}
+	return Caller{App: app, EndUserID: user}, nil
+}
+
+func (g *gateway) authenticateApp(r *http.Request) (string, *apiError) {
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	token = strings.TrimLeft(token, " ")
 	if !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return Caller{}, errMissingKey
+		return "", errMissingKey
 	}
 	// Hashing equalizes lengths so the comparison leaks nothing about key length.
 	sum := sha256.Sum256([]byte(token))
@@ -101,16 +131,9 @@ func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
 		}
 	}
 	if app == "" {
-		return Caller{}, errInvalidKey
+		return "", errInvalidKey
 	}
-	user := r.Header.Get("X-End-User-ID")
-	if user == "" {
-		return Caller{}, errMissingUser
-	}
-	if !endUserIDPattern.MatchString(user) {
-		return Caller{}, errInvalidUser
-	}
-	return Caller{App: app, EndUserID: user}, nil
+	return app, nil
 }
 
 func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -138,9 +161,33 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// before replying, and the expired deadline keeps that drain from blocking the reply.
 	rc.SetReadDeadline(time.Time{})
 
-	status, out, err := g.forward(w, r, body)
-	level, attrs := slog.LevelInfo, []any{"app", caller.App, "end_user", caller.EndUserID,
-		"status", status, "outcome", out, "duration", time.Since(start)}
+	who := []any{"app", caller.App, "end_user", caller.EndUserID}
+	var (
+		chat  *openai.Chat
+		hold  *budget.Hold
+		meter *openai.Meter
+	)
+	if g.budget != nil {
+		if chat, err = openai.ParseChat(body); err != nil {
+			writeParseError(w, err)
+			return
+		}
+		acct := budget.Account{App: caller.App, User: caller.EndUserID}
+		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand(g.policy.InputBounds(chat.Model))); err != nil {
+			writeBudgetError(w, r, err, who)
+			return
+		}
+		body, meter = chat.Rewrite(hold.MaxOutputTokens()), chat.Meter()
+	}
+
+	status, out, err := g.forward(w, r, body, meter)
+	level := slog.LevelInfo
+	attrs := append(who, "status", status, "outcome", out, "duration", time.Since(start))
+	if hold != nil {
+		charge, label := settlement(status, out, meter)
+		attrs = append(attrs, "model", chat.Model, "charge", label)
+		go settle(hold, charge, who)
+	}
 	if err != nil {
 		level, attrs = slog.LevelWarn, append(attrs, "err", err)
 	}
@@ -158,7 +205,8 @@ type outcome string
 
 const (
 	// outcomeOK means the upstream response, whatever its status, reached the client in full.
-	outcomeOK         outcome = "ok"
+	outcomeOK outcome = "ok"
+	// outcomeClientGone means the client left; the upstream response was still read to its end.
 	outcomeClientGone outcome = "client_gone"
 	// outcomeUpstreamUnavailable means no upstream response arrived, so nothing was billed.
 	outcomeUpstreamUnavailable outcome = "upstream_unavailable"
@@ -167,9 +215,12 @@ const (
 )
 
 // forward returns the status sent to the client (0 if none), how the request ended, and
-// the upstream error behind an upstream outcome.
-func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (int, outcome, error) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.completionsURL, bytes.NewReader(body))
+// the upstream error behind an upstream outcome. A departed client doesn't cancel the
+// upstream request: forward reads it to the end so the meter sees the usage report.
+func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter) (int, outcome, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.completionsURL, bytes.NewReader(body))
 	if err != nil {
 		errUpstream.write(w)
 		return errUpstream.status, outcomeUpstreamUnavailable, err
@@ -182,9 +233,6 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (
 
 	resp, err := g.client.Do(req)
 	if err != nil {
-		if r.Context().Err() != nil {
-			return 0, outcomeClientGone, nil
-		}
 		errUpstream.write(w)
 		return errUpstream.status, outcomeUpstreamUnavailable, err
 	}
@@ -194,25 +242,42 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (
 	w.WriteHeader(resp.StatusCode)
 
 	rc := http.NewResponseController(w)
+	clientGone := false
+	send := func(p []byte) {
+		clientGone = clientGone || r.Context().Err() != nil
+		if clientGone || len(p) == 0 {
+			return
+		}
+		if _, err := w.Write(p); err != nil {
+			clientGone = true
+			return
+		}
+		// Without a Flusher the response still completes, only buffered.
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			clientGone = true
+		}
+	}
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, err := w.Write(buf[:n]); err != nil {
-				return resp.StatusCode, outcomeClientGone, nil
-			}
-			// Without a Flusher the response still completes, only buffered.
-			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-				return resp.StatusCode, outcomeClientGone, nil
-			}
+		p := buf[:n]
+		if m != nil {
+			p = m.Filter(p)
 		}
-		if readErr == io.EOF {
+		send(p)
+		if readErr == io.EOF && m != nil {
+			send(m.End())
+		}
+		switch {
+		case readErr == nil:
+		case clientGone:
+			if readErr == io.EOF {
+				readErr = nil
+			}
+			return resp.StatusCode, outcomeClientGone, readErr
+		case readErr == io.EOF:
 			return resp.StatusCode, outcomeOK, nil
-		}
-		if readErr != nil {
-			if r.Context().Err() != nil {
-				return resp.StatusCode, outcomeClientGone, nil
-			}
+		default:
 			return resp.StatusCode, outcomeUpstreamTruncated, readErr
 		}
 	}
@@ -252,7 +317,7 @@ var (
 	errMissingKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "missing_api_key", "Missing bearer API key in the Authorization header."}
 	errInvalidKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "Invalid API key."}
 	errMissingUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "missing_end_user_id", "Missing X-End-User-ID header."}
-	errInvalidUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_end_user_id", "X-End-User-ID must be 1 to 128 characters from A-Z, a-z, 0-9, '.', '_', '@' and '-'."}
+	errInvalidUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_end_user_id", "End user IDs must be 1 to 128 characters from A-Z, a-z, 0-9, '.', '_', '@' and '-'."}
 	errBodyTooLarge   = &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds 20 MiB."}
 	errBadBody        = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", "Could not read request body."}
 	errRequestTimeout = &apiError{http.StatusRequestTimeout, "invalid_request_error", "request_timeout", "Timed out reading the request body."}

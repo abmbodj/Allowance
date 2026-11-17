@@ -468,36 +468,6 @@ func TestStreamCompletesWithoutFlusher(t *testing.T) {
 	}
 }
 
-func TestClientCancelCancelsUpstream(t *testing.T) {
-	logs := captureLogs(t)
-	upstreamCanceled := make(chan struct{})
-	// A long gap after the first event means no gateway write can fail and notice the
-	// disconnect, so only the propagated request context can stop the upstream call.
-	mock := mockprovider.New(mockprovider.Config{Chunks: 2, ChunkDelay: 10 * time.Second})
-	gw := newGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.ServeHTTP(w, r)
-		if r.Context().Err() != nil {
-			close(upstreamCanceled)
-		}
-	}))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	resp := post(t, ctx, gw, streamBody, authed)
-	if _, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-
-	select {
-	case <-upstreamCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("upstream request still running 2s after the client cancelled")
-	}
-	if attrs, _ := logs.completion(t); attrs["outcome"] != "client_gone" {
-		t.Fatalf("logged outcome = %q, want client_gone", attrs["outcome"])
-	}
-}
-
 func TestUpstreamErrorsPassThrough(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
