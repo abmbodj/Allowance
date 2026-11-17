@@ -11,9 +11,15 @@ models:
     input: "0.75"
     cached_input: "0.075"
     output: "4.50"
+    image_token_cap: 6000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
   gpt-5.4:
     input: 2.5
     output: "15"
+    image_token_cap: 9000
+    segment_overhead_tokens: 0
+    base_overhead_tokens: 3
 apps:
   riven:
     default_tier: free
@@ -80,6 +86,13 @@ func TestParsePolicy_RejectsWithFieldName(t *testing.T) {
 		{"no models", `models: [gpt-5.4-mini]`, `models: []`, "apps.riven.tiers.free.models"},
 		{"zero burst", `burst: 5`, `burst: 0`, "apps.riven.tiers.free.rate"},
 		{"zero period", `per: 1m, burst: 5`, `per: 0s, burst: 5`, "apps.riven.tiers.free.rate"},
+		{"missing image token cap", `image_token_cap: 6000`, ``, "models.gpt-5.4-mini.image_token_cap"},
+		{"zero image token cap", `image_token_cap: 6000`, `image_token_cap: 0`, "models.gpt-5.4-mini.image_token_cap"},
+		{"huge image token cap", `image_token_cap: 9000`, `image_token_cap: 1048577`, "models.gpt-5.4.image_token_cap"},
+		{"negative segment overhead", `segment_overhead_tokens: 4`, `segment_overhead_tokens: -1`, "models.gpt-5.4-mini.segment_overhead_tokens"},
+		{"missing base overhead", `base_overhead_tokens: 3
+  gpt-5.4:`, `
+  gpt-5.4:`, "models.gpt-5.4-mini.base_overhead_tokens"},
 		{"app name breaks the key hash tag", `  riven:`, `  "riven:x":`, "apps.riven:x"},
 		{"misspelled field", `daily_cap: "0.50"`, `daily_cpa: "0.50"`, "daily_cpa"},
 	} {
@@ -99,4 +112,14 @@ func TestParsePolicy_RejectsWithFieldName(t *testing.T) {
 func TestParsePolicy_CapExactlyAtLimitAndMaxCompletionExactlyAtCap(t *testing.T) {
 	// 4096 output tokens at 4500 nanos each cost exactly 0.018432 dollars.
 	mustPolicy(t, strings.Replace(testPolicy, `daily_cap: "0.50"`, `daily_cap: "0.018432"`, 1))
+}
+
+func TestPolicy_InputBounds(t *testing.T) {
+	p := mustPolicy(t, testPolicy)
+	if got, want := p.InputBounds("gpt-5.4-mini"), (InputBounds{ImageTokens: 6000, SegmentTokens: 4, BaseTokens: 3}); got != want {
+		t.Errorf("gpt-5.4-mini bounds = %+v, want %+v", got, want)
+	}
+	if got := p.InputBounds("gpt-6"); got != (InputBounds{}) {
+		t.Errorf("unpriced model bounds = %+v, want zeros", got)
+	}
 }

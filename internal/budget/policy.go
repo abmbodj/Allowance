@@ -24,8 +24,24 @@ const maxCap Nanos = 1 << 53
 // Policy is a validated pricing and tier configuration.
 type Policy struct {
 	prices map[string]price
+	bounds map[string]InputBounds
 	apps   map[string]app
 }
+
+// InputBounds are a model's constants in the byte bound on input tokens.
+type InputBounds struct {
+	// ImageTokens is the most input tokens one image can cost.
+	ImageTokens int64
+	// SegmentTokens is the most tokens the provider adds around each message, content
+	// part, tool and tool call, beyond the bytes the request spells out.
+	SegmentTokens int64
+	// BaseTokens is the most tokens the provider adds once per request.
+	BaseTokens int64
+}
+
+// InputBounds returns the model's bounds, or zeros for a model the policy doesn't price,
+// which Admit refuses anyway.
+func (p *Policy) InputBounds(model string) InputBounds { return p.bounds[model] }
 
 // price is per token.
 type price struct{ input, cachedInput, output Nanos }
@@ -45,9 +61,12 @@ type tier struct {
 
 type policyFile struct {
 	Models map[string]struct {
-		Input       string `yaml:"input"`
-		CachedInput string `yaml:"cached_input"`
-		Output      string `yaml:"output"`
+		Input         string `yaml:"input"`
+		CachedInput   string `yaml:"cached_input"`
+		Output        string `yaml:"output"`
+		ImageTokens   *int64 `yaml:"image_token_cap"`
+		SegmentTokens *int64 `yaml:"segment_overhead_tokens"`
+		BaseTokens    *int64 `yaml:"base_overhead_tokens"`
 	} `yaml:"models"`
 	Apps map[string]struct {
 		DefaultTier string              `yaml:"default_tier"`
@@ -79,7 +98,7 @@ func ParsePolicy(data []byte) (*Policy, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("policy: %w", err)
 	}
-	p := &Policy{prices: map[string]price{}, apps: map[string]app{}}
+	p := &Policy{prices: map[string]price{}, bounds: map[string]InputBounds{}, apps: map[string]app{}}
 	for name, m := range f.Models {
 		field := "models." + name
 		var pr price
@@ -97,6 +116,17 @@ func ParsePolicy(data []byte) (*Policy, error) {
 			}
 		}
 		p.prices[name] = pr
+		var b InputBounds
+		if b.ImageTokens, err = parseBound(m.ImageTokens, 1, field+".image_token_cap"); err != nil {
+			return nil, err
+		}
+		if b.SegmentTokens, err = parseBound(m.SegmentTokens, 0, field+".segment_overhead_tokens"); err != nil {
+			return nil, err
+		}
+		if b.BaseTokens, err = parseBound(m.BaseTokens, 0, field+".base_overhead_tokens"); err != nil {
+			return nil, err
+		}
+		p.bounds[name] = b
 	}
 	if len(f.Apps) == 0 {
 		return nil, errors.New("policy: apps: at least one app is required")
@@ -166,6 +196,19 @@ func (p *Policy) parseTier(name string, tf tierFile, field string) (tier, error)
 		}
 	}
 	return t, nil
+}
+
+// maxBound keeps the input bound of a 20 MiB request far from int64 overflow.
+const maxBound = 1 << 20
+
+func parseBound(v *int64, least int64, field string) (int64, error) {
+	if v == nil {
+		return 0, fmt.Errorf("policy: %s: required", field)
+	}
+	if *v < least || *v > maxBound {
+		return 0, fmt.Errorf("policy: %s: %d is outside %d to %d tokens", field, *v, least, maxBound)
+	}
+	return *v, nil
 }
 
 func parsePrice(s, field string) (Nanos, error) {
