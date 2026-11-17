@@ -48,8 +48,8 @@ const (
         models: [small, big]`
 	diffHead = `
 models:
-  small: {input: "1", cached_input: "0.5", output: "2"}
-  big: {input: "10", output: "20"}
+  small: {input: "1", cached_input: "0.5", output: "2", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+  big: {input: "10", output: "20", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
 apps:
   riven:
     default_tier: free
