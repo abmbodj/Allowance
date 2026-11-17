@@ -34,12 +34,13 @@ const settleTimeout = 10 * time.Second
 func settle(h *budget.Hold, c budget.Charge, who []any) {
 	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer cancel()
-	err := h.Settle(ctx, c)
-	switch {
-	case errors.Is(err, budget.ErrBoundViolated):
-		slog.Error("budget settle", append(who, "err", err)...)
-	case err != nil:
-		slog.Warn("budget settle failed, the hold expires charged in full", append(who, "err", err)...)
+	rec := h.Settle(ctx, c)
+	attrs := append(who, "hold", rec.HoldID, "tier", rec.Tier, "reserved", rec.Reserved, "charged", rec.Charged)
+	switch rec.Result {
+	case budget.Overran:
+		slog.Error("budget settle overran the reservation; the excess is charged", attrs...)
+	case budget.Unconfirmed:
+		slog.Warn("budget settle failed, the hold expires charged in full", append(attrs, "err", rec.Err)...)
 	}
 }
 

@@ -96,6 +96,7 @@ type modelHold struct {
 	id         string
 	real       *Hold
 	demand     Demand
+	tier       string
 	amount     Nanos
 	maxOut     int64
 	day, month string
@@ -198,7 +199,7 @@ func (a *modelAccount) admit(v view, d Demand, now time.Time) (admitResult, *mod
 	if c[month]+amount > t.monthCap {
 		return admitResult{Kind: MonthCap, Tier: name, RetryAfter: startOfNextMonth(now).Sub(now)}, nil
 	}
-	h := &modelHold{demand: d, amount: amount, maxOut: out, day: day, month: month}
+	h := &modelHold{demand: d, tier: name, amount: amount, maxOut: out, day: day, month: month}
 	a.holds = append(a.holds, h)
 	a.ceiling[day] = max(a.ceiling[day], t.dayCap)
 	a.ceiling[month] = max(a.ceiling[month], t.monthCap)
@@ -535,14 +536,28 @@ func (d *differential) settle(a *modelAccount) {
 	day, month := periodKeys(a.acct, now)
 	wantViolated := a.settle(h, kind, u)
 
-	err := h.real.Settle(d.ctx, kind.charge(u))
-	gotViolated := errors.Is(err, ErrBoundViolated)
-	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis err=%v", h.id, kind, u, before, wantViolated, err)
-	if err != nil && !gotViolated {
-		d.fail("settle returned an unexpected error: %v", err)
+	monthBefore, _ := d.rdb.Get(d.ctx, h.month).Int64()
+	rec := h.real.Settle(d.ctx, kind.charge(u))
+	monthAfter, _ := d.rdb.Get(d.ctx, h.month).Int64()
+	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis %s charged=%d err=%v", h.id, kind, u, before, wantViolated, rec.Result, rec.Charged, rec.Err)
+	want := Settled
+	switch {
+	case before != live:
+		want = Expired
+	case wantViolated:
+		want = Overran
 	}
-	if gotViolated != wantViolated {
-		d.fail("settle bound violation: redis %t, model %t", gotViolated, wantViolated)
+	if rec.Result != want {
+		d.fail("settle result: redis %s, model %s", rec.Result, want)
+	}
+	if rec.HoldID != h.real.ID() || rec.Tier != h.tier || rec.Reserved != h.amount {
+		d.fail("receipt names hold %s tier %q reserved %d, want %s %q %d", rec.HoldID, rec.Tier, rec.Reserved, h.real.ID(), h.tier, h.amount)
+	}
+	if want != Expired && rec.Charged != h.actual {
+		d.fail("receipt charged %d, model charged %d", rec.Charged, h.actual)
+	}
+	if delta := Nanos(monthAfter - monthBefore); delta != rec.Charged-rec.Reserved {
+		d.fail("month counter moved %d, but the receipt says charged %d of reserved %d", delta, rec.Charged, rec.Reserved)
 	}
 	switch before {
 	case settled:

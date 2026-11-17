@@ -228,8 +228,8 @@ func TestContention_100ParallelAtEdge(t *testing.T) {
 	for i, h := range admitted {
 		u := Usage{Input: int64(i), CachedInput: 3, Output: int64(i % 7)}
 		want += int64(i)*1000 + 3*500 + int64(i%7)*2000
-		if err := h.Settle(ctx, Actual(u)); err != nil {
-			t.Fatal(err)
+		if rec := h.Settle(ctx, Actual(u)); rec.Result != Settled {
+			t.Fatalf("settle %+v, want settled", rec)
 		}
 	}
 	if got := counter(t, reader, dayKey); got != want {
@@ -244,18 +244,31 @@ func TestSettle(t *testing.T) {
 	ctx := context.Background()
 	rdb := newClient(t)
 	b := newBudget(t, rdb, redisPolicyHead, clockAt(noon))
-	settled := func(t *testing.T, c Charge) (int64, error) {
+	settled := func(t *testing.T, c Charge) (int64, Receipt) {
 		acct := account(t, "riven")
-		err := mustAdmit(t, b, acct, small).Settle(ctx, c)
-		return counter(t, rdb, docKey(acct, "d:2026-11-17")), err
+		rec := mustAdmit(t, b, acct, small).Settle(ctx, c)
+		return counter(t, rdb, docKey(acct, "d:2026-11-17")), rec
 	}
 
 	t.Run("actual, then repeats change nothing", func(t *testing.T) {
 		acct := account(t, "riven")
 		h := mustAdmit(t, b, acct, small)
-		for _, c := range []Charge{Actual(Usage{Output: 10}), Actual(Usage{Output: 50}), Nothing(), Reserved()} {
-			if err := h.Settle(ctx, c); err != nil {
-				t.Fatal(err)
+		rec := h.Settle(ctx, Actual(Usage{Output: 10}))
+		want := Receipt{HoldID: h.ID(), Tier: "free", Month: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			Reserved: freeAmount, Usage: &Usage{Output: 10}, Cost: 20_000, Charged: 20_000, Result: Settled}
+		if rec.Usage == nil || *rec.Usage != *want.Usage {
+			t.Fatalf("receipt usage %v, want %v", rec.Usage, want.Usage)
+		}
+		rec.Usage = want.Usage
+		if rec != want {
+			t.Fatalf("receipt %+v, want %+v", rec, want)
+		}
+		if len(h.ID()) != 32 {
+			t.Fatalf("hold id %q, want 32 hex characters", h.ID())
+		}
+		for _, c := range []Charge{Actual(Usage{Output: 50}), Nothing(), Reserved()} {
+			if rec := h.Settle(ctx, c); rec.Result != Expired || rec.Charged != freeAmount {
+				t.Fatalf("repeat settle %+v, want expired with the reservation as the charge", rec)
 			}
 			if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 20_000 {
 				t.Fatalf("day counter %d after %+v, want the first settle's 20000", got, c)
@@ -263,19 +276,19 @@ func TestSettle(t *testing.T) {
 		}
 	})
 	t.Run("nothing refunds", func(t *testing.T) {
-		if got, err := settled(t, Nothing()); err != nil || got != 0 {
-			t.Fatalf("counter %d, err %v, want 0", got, err)
+		if got, rec := settled(t, Nothing()); rec.Result != Settled || rec.Charged != 0 || rec.Usage != nil || got != 0 {
+			t.Fatalf("counter %d, receipt %+v, want 0 charged and no usage", got, rec)
 		}
 	})
 	t.Run("reserved keeps the reservation", func(t *testing.T) {
-		if got, err := settled(t, Reserved()); err != nil || got != freeAmount {
-			t.Fatalf("counter %d, err %v, want %d", got, err, freeAmount)
+		if got, rec := settled(t, Reserved()); rec.Result != Settled || rec.Charged != freeAmount || got != freeAmount {
+			t.Fatalf("counter %d, receipt %+v, want %d", got, rec, freeAmount)
 		}
 	})
-	t.Run("bound violation charges the excess and reports it", func(t *testing.T) {
-		got, err := settled(t, Actual(Usage{Output: 1000}))
-		if !errors.Is(err, ErrBoundViolated) || got != 2_000_000 {
-			t.Fatalf("counter %d, err %v, want 2000000 and ErrBoundViolated", got, err)
+	t.Run("overrun charges the excess and reports it", func(t *testing.T) {
+		got, rec := settled(t, Actual(Usage{Output: 1000}))
+		if rec.Result != Overran || rec.Charged != 2_000_000 || got != 2_000_000 {
+			t.Fatalf("counter %d, receipt %+v, want 2000000 overran", got, rec)
 		}
 	})
 	t.Run("after expiry keeps the full charge", func(t *testing.T) {
@@ -283,11 +296,21 @@ func TestSettle(t *testing.T) {
 		acct := account(t, "riven")
 		h := mustAdmit(t, short, acct, small)
 		time.Sleep(200 * time.Millisecond)
-		if err := h.Settle(ctx, Nothing()); err != nil {
-			t.Fatal(err)
+		if rec := h.Settle(ctx, Nothing()); rec.Result != Expired || rec.Charged != freeAmount {
+			t.Fatalf("receipt %+v, want expired with the full reservation", rec)
 		}
 		if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
 			t.Fatalf("counter %d, want the full reservation %d", got, freeAmount)
+		}
+	})
+	t.Run("unreachable Redis is unconfirmed", func(t *testing.T) {
+		h := mustAdmit(t, b, account(t, "riven"), small)
+		dead := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+		defer dead.Close()
+		h.b = New(Config{Redis: dead, Policy: b.policy, Now: b.now})
+		rec := h.Settle(ctx, Nothing())
+		if rec.Result != Unconfirmed || rec.Err == nil || rec.Charged != freeAmount {
+			t.Fatalf("receipt %+v, want unconfirmed with the reservation as the charge", rec)
 		}
 	})
 }
@@ -388,8 +411,8 @@ func TestSettle_AcrossMidnightUsesTheAdmissionPeriod(t *testing.T) {
 
 	h := mustAdmit(t, b, acct, small)
 	clock.set(time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC))
-	if err := h.Settle(ctx, Actual(Usage{Output: 7})); err != nil {
-		t.Fatal(err)
+	if rec := h.Settle(ctx, Actual(Usage{Output: 7})); rec.Result != Settled || !rec.Month.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("receipt %+v, want settled to November", rec)
 	}
 	for _, key := range []string{"d:2026-11-30", "m:2026-11"} {
 		if got := counter(t, rdb, docKey(acct, key)); got != 14_000 {
