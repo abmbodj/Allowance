@@ -63,6 +63,9 @@ func loadConfig(getenv func(string) string) (string, gateway.Config, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an http(s) URL, got %q", cfg.UpstreamBaseURL)
 	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an origin such as https://api.openai.com, got %q: drop the path, query and fragment because the gateway appends /v1/chat/completions", cfg.UpstreamBaseURL)
+	}
 	if cfg.UpstreamKey == "" {
 		return "", cfg, errors.New("OPENAI_API_KEY is required")
 	}

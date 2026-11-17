@@ -20,3 +20,26 @@ func TestParseAppKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigBaseURL(t *testing.T) {
+	cases := []struct {
+		url string
+		ok  bool
+	}{
+		{"https://api.openai.com", true},
+		{"https://api.openai.com/", true},
+		{"http://127.0.0.1:9090", true},
+		{"https://api.openai.com/v1", false},
+		{"http://127.0.0.1:9090/v1/", false},
+		{"https://api.openai.com/?beta=1", false},
+		{"https://api.openai.com/#frag", false},
+		{"ftp://api.openai.com", false},
+	}
+	for _, tc := range cases {
+		env := map[string]string{"OPENAI_BASE_URL": tc.url, "OPENAI_API_KEY": "sk", "GATEWAY_APP_KEYS": "riven:k1"}
+		_, _, err := loadConfig(func(k string) string { return env[k] })
+		if (err == nil) != tc.ok {
+			t.Errorf("OPENAI_BASE_URL=%q: err = %v, want accepted = %v", tc.url, err, tc.ok)
+		}
+	}
+}
