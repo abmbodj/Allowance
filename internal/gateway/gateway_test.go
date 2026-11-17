@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,22 +24,79 @@ const (
 	upstreamKey = "sk-upstream"
 )
 
+func serve(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func config(upstreamURL string) gateway.Config {
+	return gateway.Config{
+		UpstreamBaseURL: upstreamURL,
+		UpstreamKey:     upstreamKey,
+		AppKeys:         map[string]string{appKey: "riven", "locy-app-secret": "locy"},
+	}
+}
+
 func newGateway(t *testing.T, upstream http.Handler) *httptest.Server {
 	t.Helper()
-	up := httptest.NewServer(upstream)
-	t.Cleanup(up.Close)
-	return newGatewayTo(t, up.URL)
+	return newGatewayTo(t, serve(t, upstream).URL)
 }
 
 func newGatewayTo(t *testing.T, upstreamURL string) *httptest.Server {
 	t.Helper()
-	gw := httptest.NewServer(gateway.New(gateway.Config{
-		UpstreamBaseURL: upstreamURL,
-		UpstreamKey:     upstreamKey,
-		AppKeys:         map[string]string{appKey: "riven", "locy-app-secret": "locy"},
-	}))
-	t.Cleanup(gw.Close)
-	return gw
+	return serve(t, gateway.New(config(upstreamURL)))
+}
+
+// logRecords is a slog.Handler that captures records, so tests can read what the gateway
+// reports about a request without hooks in production code.
+type logRecords chan slog.Record
+
+func (c logRecords) Enabled(context.Context, slog.Level) bool { return true }
+func (c logRecords) WithAttrs([]slog.Attr) slog.Handler       { return c }
+func (c logRecords) WithGroup(string) slog.Handler            { return c }
+func (c logRecords) Handle(_ context.Context, r slog.Record) error {
+	select {
+	case c <- r.Clone():
+	default:
+	}
+	return nil
+}
+
+// captureLogs routes the default logger into the returned channel until the test ends.
+// Tests that call it must not run in parallel.
+func captureLogs(t *testing.T) logRecords {
+	c := make(logRecords, 64)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(c))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return c
+}
+
+// completion waits for the gateway's "chat completion" line and returns its attributes
+// along with the records logged before it.
+func (c logRecords) completion(t *testing.T) (map[string]string, []slog.Record) {
+	t.Helper()
+	var earlier []slog.Record
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case r := <-c:
+			if r.Message != "chat completion" {
+				earlier = append(earlier, r)
+				continue
+			}
+			attrs := map[string]string{}
+			r.Attrs(func(a slog.Attr) bool {
+				attrs[a.Key] = a.Value.String()
+				return true
+			})
+			return attrs, earlier
+		case <-timeout:
+			t.Fatal("gateway never logged its chat completion line")
+		}
+	}
 }
 
 func post(t *testing.T, ctx context.Context, gw *httptest.Server, body string, headers map[string]string) *http.Response {
@@ -237,7 +296,79 @@ func TestOversizedBodyRejected(t *testing.T) {
 	}
 }
 
+func TestStreamOutcome(t *testing.T) {
+	cases := []struct {
+		name      string
+		upstream  http.Handler
+		lastChunk string
+		outcome   string
+	}{
+		{"complete", mockprovider.New(mockprovider.Config{Chunks: 2}), "tok1 ", "ok"},
+		{"upstream dies mid-stream", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"n\":0}\n\ndata: {\"n\":1}\n\n")
+			http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}), `data: {"n":1}`, "upstream_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			gw := newGateway(t, tc.upstream)
+
+			resp := post(t, t.Context(), gw, streamBody, authed)
+			// A truncated stream may or may not end in a read error; its bytes are what matter.
+			got, _ := io.ReadAll(resp.Body)
+
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			if done := bytes.Contains(got, []byte("data: [DONE]")); done != (tc.outcome == "ok") {
+				t.Fatalf("stream ended with [DONE] = %v:\n%s", done, got)
+			}
+			if !bytes.Contains(got, []byte(tc.lastChunk)) {
+				t.Fatalf("client missed streamed chunks:\n%s", got)
+			}
+
+			attrs, earlier := logs.completion(t)
+			if attrs["outcome"] != tc.outcome || attrs["status"] != "200" {
+				t.Fatalf("logged outcome=%q status=%q, want %q 200", attrs["outcome"], attrs["status"], tc.outcome)
+			}
+			warned := false
+			for _, r := range earlier {
+				warned = warned || r.Level == slog.LevelWarn
+			}
+			if want := tc.outcome == "upstream_error"; warned != want {
+				t.Fatalf("logged a warning = %v, want %v", warned, want)
+			}
+		})
+	}
+}
+
+func TestStreamCompletesWithoutFlusher(t *testing.T) {
+	logs := captureLogs(t)
+	up := serve(t, mockprovider.New(mockprovider.Config{Chunks: 2}))
+	h := gateway.New(config(up.URL))
+	gw := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A middleware writer with no Flush or Unwrap method.
+		h.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+	}))
+
+	resp := post(t, t.Context(), gw, streamBody, authed)
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasSuffix(got, []byte("data: [DONE]\n\n")) {
+		t.Fatalf("stream truncated:\n%s", got)
+	}
+	if attrs, _ := logs.completion(t); attrs["outcome"] != "ok" {
+		t.Fatalf("logged outcome = %q, want ok", attrs["outcome"])
+	}
+}
+
 func TestClientCancelCancelsUpstream(t *testing.T) {
+	logs := captureLogs(t)
 	upstreamCanceled := make(chan struct{})
 	// A long gap after the first event means no gateway write can fail and notice the
 	// disconnect, so only the propagated request context can stop the upstream call.
@@ -260,6 +391,9 @@ func TestClientCancelCancelsUpstream(t *testing.T) {
 	case <-upstreamCanceled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream request still running 2s after the client cancelled")
+	}
+	if attrs, _ := logs.completion(t); attrs["outcome"] != "client_gone" {
+		t.Fatalf("logged outcome = %q, want client_gone", attrs["outcome"])
 	}
 }
 

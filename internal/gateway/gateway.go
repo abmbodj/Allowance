@@ -116,17 +116,28 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status := g.forward(w, r, body)
+	status, out := g.forward(w, r, body)
 	slog.Info("chat completion", "app", caller.App, "end_user", caller.EndUserID,
-		"status", status, "duration", time.Since(start))
+		"status", status, "outcome", out, "duration", time.Since(start))
 }
 
-// forward returns the status sent to the client, or 499 when the client left first.
-func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) int {
+// outcome is how a forwarded request ended. Budget settling switches on it, so it alone
+// decides whether the client got the whole upstream response.
+type outcome string
+
+const (
+	// outcomeOK means the upstream response, whatever its status, reached the client in full.
+	outcomeOK            outcome = "ok"
+	outcomeClientGone    outcome = "client_gone"
+	outcomeUpstreamError outcome = "upstream_error"
+)
+
+// forward returns the status sent to the client, or 0 if none was sent, and how it ended.
+func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (int, outcome) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.completionsURL, bytes.NewReader(body))
 	if err != nil {
 		errUpstream.write(w)
-		return errUpstream.status
+		return errUpstream.status, outcomeUpstreamError
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+g.upstreamKey)
@@ -137,11 +148,11 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) i
 	resp, err := g.client.Do(req)
 	if err != nil {
 		if r.Context().Err() != nil {
-			return 499
+			return 0, outcomeClientGone
 		}
 		slog.Warn("upstream request failed", "err", err)
 		errUpstream.write(w)
-		return errUpstream.status
+		return errUpstream.status, outcomeUpstreamError
 	}
 	defer resp.Body.Close()
 
@@ -154,21 +165,22 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) i
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, err := w.Write(buf[:n]); err != nil {
-				return 499
+				return resp.StatusCode, outcomeClientGone
 			}
-			if err := rc.Flush(); err != nil {
-				return 499
+			// Without a Flusher the response still completes, only buffered.
+			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return resp.StatusCode, outcomeClientGone
 			}
 		}
 		if readErr == io.EOF {
-			return resp.StatusCode
+			return resp.StatusCode, outcomeOK
 		}
 		if readErr != nil {
 			if r.Context().Err() != nil {
-				return 499
+				return resp.StatusCode, outcomeClientGone
 			}
 			slog.Warn("upstream body read failed", "err", readErr)
-			return resp.StatusCode
+			return resp.StatusCode, outcomeUpstreamError
 		}
 	}
 }
