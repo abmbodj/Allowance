@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"llm-gateway/internal/gateway"
+	"github.com/abmbodj/allowance/internal/gateway"
 )
 
 func main() {
