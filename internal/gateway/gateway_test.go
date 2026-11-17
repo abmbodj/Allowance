@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -291,6 +292,41 @@ func TestOversizedBodyRejected(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	decodeError(t, resp)
+	if calls.Load() != 0 {
+		t.Fatal("upstream was called")
+	}
+}
+
+func TestStalledBodyTimesOut(t *testing.T) {
+	var calls atomic.Int32
+	up := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+	}))
+	cfg := config(up.URL)
+	cfg.BodyReadTimeout = 100 * time.Millisecond
+	gw := serve(t, gateway.New(cfg))
+
+	conn, err := net.Dial("tcp", gw.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// Promise 100 bytes, send one, then stall.
+	fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: gw\r\nAuthorization: Bearer %s\r\n"+
+		"X-End-User-ID: u\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{", appKey)
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no response to a stalled body: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if code := decodeError(t, resp).Error.Code; code != "request_timeout" {
+		t.Fatalf("code = %q", code)
+	}
 	if calls.Load() != 0 {
 		t.Fatal("upstream was called")
 	}

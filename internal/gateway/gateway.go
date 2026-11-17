@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -27,6 +29,8 @@ type Config struct {
 	UpstreamKey     string
 	// AppKeys maps an app's bearer key to the app's name.
 	AppKeys map[string]string
+	// BodyReadTimeout bounds reading the request body. Zero means 30 seconds.
+	BodyReadTimeout time.Duration
 }
 
 type appKey struct {
@@ -35,16 +39,18 @@ type appKey struct {
 }
 
 type gateway struct {
-	completionsURL string
-	upstreamKey    string
-	appKeys        []appKey
-	client         *http.Client
+	completionsURL  string
+	upstreamKey     string
+	appKeys         []appKey
+	bodyReadTimeout time.Duration
+	client          *http.Client
 }
 
 func New(cfg Config) http.Handler {
 	g := &gateway{
-		completionsURL: strings.TrimRight(cfg.UpstreamBaseURL, "/") + "/v1/chat/completions",
-		upstreamKey:    cfg.UpstreamKey,
+		completionsURL:  strings.TrimRight(cfg.UpstreamBaseURL, "/") + "/v1/chat/completions",
+		upstreamKey:     cfg.UpstreamKey,
+		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
 		client: &http.Client{
 			Transport: newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -106,15 +112,23 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		apiErr.write(w)
 		return
 	}
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(g.bodyReadTimeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		if errors.As(err, new(*http.MaxBytesError)) {
+		switch {
+		case errors.As(err, new(*http.MaxBytesError)):
 			errBodyTooLarge.write(w)
-		} else {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			errRequestTimeout.write(w)
+		default:
 			errBadBody.write(w)
 		}
 		return
 	}
+	// Cleared only on success: after a failed read, net/http drains the rest of the body
+	// before replying, and the expired deadline keeps that drain from blocking the reply.
+	rc.SetReadDeadline(time.Time{})
 
 	status, out := g.forward(w, r, body)
 	slog.Info("chat completion", "app", caller.App, "end_user", caller.EndUserID,
@@ -216,12 +230,13 @@ type apiError struct {
 }
 
 var (
-	errMissingKey   = &apiError{http.StatusUnauthorized, "invalid_request_error", "missing_api_key", "Missing bearer API key in the Authorization header."}
-	errInvalidKey   = &apiError{http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "Invalid API key."}
-	errMissingUser  = &apiError{http.StatusBadRequest, "invalid_request_error", "missing_end_user_id", "Missing X-End-User-ID header."}
-	errBodyTooLarge = &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds 20 MiB."}
-	errBadBody      = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", "Could not read request body."}
-	errUpstream     = &apiError{http.StatusBadGateway, "api_error", "upstream_unavailable", "The upstream provider could not be reached."}
+	errMissingKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "missing_api_key", "Missing bearer API key in the Authorization header."}
+	errInvalidKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "Invalid API key."}
+	errMissingUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "missing_end_user_id", "Missing X-End-User-ID header."}
+	errBodyTooLarge   = &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds 20 MiB."}
+	errBadBody        = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", "Could not read request body."}
+	errRequestTimeout = &apiError{http.StatusRequestTimeout, "invalid_request_error", "request_timeout", "Timed out reading the request body."}
+	errUpstream       = &apiError{http.StatusBadGateway, "api_error", "upstream_unavailable", "The upstream provider could not be reached."}
 )
 
 func (e *apiError) write(w http.ResponseWriter) {
