@@ -1,0 +1,237 @@
+package ledger
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io/fs"
+	"os"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/abmbodj/allowance/internal/budget"
+)
+
+var container struct {
+	once sync.Once
+	c    *tcpostgres.PostgresContainer
+	url  string
+	err  error
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if container.c != nil {
+		container.c.Terminate(context.Background())
+	}
+	os.Exit(code)
+}
+
+// databaseURL starts Postgres once and applies every migration twice, which also checks
+// that they are idempotent.
+func databaseURL(t *testing.T) string {
+	t.Helper()
+	container.once.Do(func() {
+		ctx := context.Background()
+		container.c, container.err = tcpostgres.Run(ctx, "postgres:17", tcpostgres.BasicWaitStrategies())
+		if container.err != nil {
+			return
+		}
+		if container.url, container.err = container.c.ConnectionString(ctx, "sslmode=disable"); container.err != nil {
+			return
+		}
+		container.err = migrate(ctx, container.url)
+	})
+	if container.err != nil {
+		t.Fatal(container.err)
+	}
+	return container.url
+}
+
+func migrate(ctx context.Context, url string) error {
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	files, err := fs.Glob(Migrations, "migrations/*.sql")
+	if err != nil {
+		return err
+	}
+	for range 2 {
+		for _, f := range files {
+			sql, err := Migrations.ReadFile(f)
+			if err != nil {
+				return err
+			}
+			if _, err := conn.Exec(ctx, string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// execPool connects the way production does: no named prepared statements.
+func execPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(databaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	// West of UTC, so a month start sent as a timestamp would land on the previous day.
+	cfg.ConnConfig.RuntimeParams["timezone"] = "America/Los_Angeles"
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func fullRow() Row {
+	return Row{
+		ID:            newID(),
+		StartedAt:     time.Date(2026, 11, 17, 12, 0, 0, 123456000, time.UTC),
+		BudgetMonth:   time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		App:           "riven",
+		EndUser:       "u_123",
+		Tier:          "supporter",
+		Model:         "gpt-5.4-mini",
+		Stream:        true,
+		Status:        200,
+		Outcome:       "ok",
+		Charge:        "actual",
+		Settle:        "settled",
+		Usage:         &budget.Usage{Input: 20, CachedInput: 100, Output: 30},
+		CostNanos:     ptr(budget.Nanos(130_000)),
+		ReservedNanos: 300_000,
+		ChargedNanos:  130_000,
+		Duration:      1500 * time.Millisecond,
+		TTFB:          ptr(200 * time.Millisecond),
+		Overhead:      750 * time.Microsecond,
+	}
+}
+
+// readRow reads a row back through the same columns the insert names.
+func readRow(t *testing.T, pool *pgxpool.Pool, id string) Row {
+	t.Helper()
+	var (
+		r                     Row
+		month                 time.Time
+		status                int16
+		input, cached, output *int64
+		cost, ttfb            *int64
+		reserved, charged     int64
+		duration, overhead    int64
+	)
+	err := pool.QueryRow(context.Background(), `
+select replace(id::text, '-', ''), started_at, budget_month, app, end_user, tier, model, stream,
+  status, outcome, charge, settle, input_tokens, cached_input_tokens, output_tokens, cost_nanos,
+  reserved_nanos, charged_nanos, duration_ms, ttfb_ms, overhead_us
+from allowance.requests where id = $1::uuid`, id).Scan(
+		&r.ID, &r.StartedAt, &month, &r.App, &r.EndUser, &r.Tier, &r.Model, &r.Stream,
+		&status, &r.Outcome, &r.Charge, &r.Settle, &input, &cached, &output, &cost,
+		&reserved, &charged, &duration, &ttfb, &overhead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.StartedAt, r.BudgetMonth, r.Status = r.StartedAt.UTC(), month, int(status)
+	if input != nil {
+		r.Usage = &budget.Usage{Input: *input, CachedInput: *cached, Output: *output}
+	}
+	if cost != nil {
+		r.CostNanos = ptr(budget.Nanos(*cost))
+	}
+	if ttfb != nil {
+		r.TTFB = ptr(time.Duration(*ttfb) * time.Millisecond)
+	}
+	r.ReservedNanos, r.ChargedNanos = budget.Nanos(reserved), budget.Nanos(charged)
+	r.Duration, r.Overhead = time.Duration(duration)*time.Millisecond, time.Duration(overhead)*time.Microsecond
+	return r
+}
+
+func TestInsert_WritesEachRowOnce(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+
+	unknown := fullRow()
+	unknown.Stream, unknown.Status, unknown.Outcome, unknown.Charge = false, 0, "upstream_unavailable", "nothing"
+	unknown.Usage, unknown.CostNanos, unknown.TTFB, unknown.ChargedNanos = nil, nil, nil, 0
+	reserved := fullRow()
+	reserved.Outcome, reserved.Charge, reserved.Settle = "upstream_truncated", "reserved", "unconfirmed"
+	reserved.Usage, reserved.CostNanos, reserved.ChargedNanos = nil, nil, 300_000
+	reserved.BudgetMonth = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	batch := []Row{fullRow(), unknown, reserved}
+
+	for i, want := range []int64{3, 0} {
+		written, err := insert(ctx, pool, batch)
+		if err != nil || written != want {
+			t.Fatalf("insert %d wrote %d rows, err %v; want %d", i+1, written, err, want)
+		}
+	}
+	for _, want := range batch {
+		if got := readRow(t, pool, want.ID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("read back\n%+v\nwant\n%+v", got, want)
+		}
+	}
+
+	again := fullRow()
+	written, err := insert(ctx, pool, []Row{batch[0], again})
+	if err != nil || written != 1 {
+		t.Fatalf("a batch with one new row wrote %d, err %v; want 1", written, err)
+	}
+}
+
+func TestInsert_RejectsRowsTheChecksForbid(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+	for name, tc := range map[string]struct {
+		edit       func(*Row)
+		code, name string
+	}{
+		"unknown outcome":           {func(r *Row) { r.Outcome = "lost" }, "23514", "requests_outcome_check"},
+		"unknown settle":            {func(r *Row) { r.Settle = "maybe" }, "23514", "requests_settle_check"},
+		"usage without a cost":      {func(r *Row) { r.CostNanos = nil }, "23514", "requests_check"},
+		"cost without usage":        {func(r *Row) { r.Usage = nil }, "23514", "requests_check"},
+		"negative tokens":           {func(r *Row) { r.Usage = &budget.Usage{Output: -1} }, "23514", "requests_output_tokens_check"},
+		"negative cost":             {func(r *Row) { r.CostNanos = ptr(budget.Nanos(-5)) }, "23514", "requests_cost_nanos_check"},
+		"negative charged":          {func(r *Row) { r.ChargedNanos = -1 }, "23514", "requests_charged_nanos_check"},
+		"hold id that is not a key": {func(r *Row) { r.ID = "not-hex" }, "22P02", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := fullRow()
+			tc.edit(&bad)
+			good := fullRow()
+			_, err := insert(ctx, pool, []Row{good, bad})
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != tc.code || pgErr.ConstraintName != tc.name {
+				t.Fatalf("insert err %v, want SQLSTATE %s on constraint %q", err, tc.code, tc.name)
+			}
+			var n int
+			if err := pool.QueryRow(ctx, "select count(*) from allowance.requests where id = $1::uuid", good.ID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Fatal("a rejected batch wrote its good row")
+			}
+		})
+	}
+}
