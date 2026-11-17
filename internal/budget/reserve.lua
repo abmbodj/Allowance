@@ -9,7 +9,7 @@
 --   2 rate   STRING GCRA theoretical arrival time, microseconds (Redis clock)
 --   3 day    STRING committed nano-dollars for the UTC day
 --   4 month  STRING committed nano-dollars for the UTC month
---   5 hold   STRING reserved nano-dollars, created here
+--   5 hold   HASH a reserved nano-dollars, t tier, m max output tokens, created here
 --
 -- ARGV:
 --   1 default tier name
@@ -21,12 +21,14 @@
 --        name, emission_us, burst_tolerance_us, day_cap, month_cap, amount, max_out
 --      amount = -1 means the requested model is not in that tier.
 --
--- Returns {code, tier, max_out, retry_ms}
+-- Returns {code, tier, max_out, retry_ms, amount}
 --   code 0 admitted, 1 rate limited, 2 day cap, 3 month cap,
 --        4 model not in tier, 5 request larger than a whole period's cap.
 --   retry_ms is set only for code 1. The gateway derives period resets itself.
+--   amount is what the hold reserved, set only for code 0.
 --   A reserve whose hold key already exists is a replay of an ambiguous earlier attempt:
---   it returns admitted and changes nothing, so a retry can never charge twice.
+--   it returns admitted with the tier, max_out and amount the hold was created with, even if
+--   a tier push landed since, and changes nothing, so a retry can never charge twice.
 
 local ROW = 7
 
@@ -53,7 +55,8 @@ local amount     = tonumber(ARGV[row + 5])
 local max_out    = tonumber(ARGV[row + 6])
 
 if redis.call('EXISTS', KEYS[5]) == 1 then
-  return {0, tier, max_out, 0}
+  local held = redis.call('HMGET', KEYS[5], 'a', 't', 'm')
+  return {0, held[2], tonumber(held[3]), 0, tonumber(held[1])}
 end
 
 if amount < 0 then
@@ -88,5 +91,6 @@ redis.call('INCRBY', KEYS[3], amount)
 redis.call('PEXPIREAT', KEYS[3], ARGV[2])
 redis.call('INCRBY', KEYS[4], amount)
 redis.call('PEXPIREAT', KEYS[4], ARGV[3])
-redis.call('SET', KEYS[5], amount, 'PX', ARGV[4])
-return {0, tier, max_out, 0}
+redis.call('HSET', KEYS[5], 'a', amount, 't', tier, 'm', max_out)
+redis.call('PEXPIRE', KEYS[5], ARGV[4])
+return {0, tier, max_out, 0, amount}

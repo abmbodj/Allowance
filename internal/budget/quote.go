@@ -84,6 +84,14 @@ func reservation(pr price, input, maxOut, n int64) Nanos {
 	return Nanos(in + out)
 }
 
-func (pr price) cost(u Usage) Nanos {
-	return Nanos(u.Input)*pr.input + Nanos(u.CachedInput)*pr.cachedInput + Nanos(u.Output)*pr.output
+// cost prices u exactly. It reports false when a count is negative or the total passes
+// 2^53 nano-dollars, which Lua's doubles can't add exactly.
+func (pr price) cost(u Usage) (Nanos, bool) {
+	in, ok1 := mul(u.Input, int64(pr.input))
+	cached, ok2 := mul(u.CachedInput, int64(pr.cachedInput))
+	out, ok3 := mul(u.Output, int64(pr.output))
+	if !ok1 || !ok2 || !ok3 || Nanos(in) > maxCap || Nanos(cached) > maxCap || Nanos(out) > maxCap || Nanos(in+cached+out) > maxCap {
+		return 0, false
+	}
+	return Nanos(in + cached + out), true
 }

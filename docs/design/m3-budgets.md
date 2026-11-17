@@ -66,18 +66,18 @@ alw:{app:user}:tier               HASH   name, version            no TTL, writte
 alw:{app:user}:rate               STRING GCRA arrival time, µs on the Redis clock
 alw:{app:user}:d:<YYYY-MM-DD>     STRING committed nano-dollars for the UTC day     expires 2 days after the day ends
 alw:{app:user}:m:<YYYY-MM>        STRING committed nano-dollars for the UTC month   expires 35 days after the month ends
-alw:{app:user}:h:<hold id>        STRING reserved nano-dollars                      TTL = hold lifetime
+alw:{app:user}:h:<hold id>        HASH   a amount, t tier, m max output; s charged, v bound violated once settled   TTL = hold lifetime
 ```
 
 ### The invariant
 
-A period counter equals settled spend plus live reservations. Reserve adds the full reservation. Settle applies `actual - reserved` and deletes the hold. Expiry deletes the hold and nothing else, so an unsettled hold stays charged in full.
+A period counter equals settled spend plus live reservations. Reserve adds the full reservation. Settle applies `actual - reserved` and marks the hold settled with its charge. Expiry deletes the hold and nothing else, so an unsettled hold stays charged in full.
 
 Why spend can't pass the cap:
 
 1. Admission is one Lua call that increments the counter only when `counter + amount <= cap`. Redis runs scripts one at a time, so racing replicas queue. After every admission, `counter <= cap`.
 2. Each hold's real cost is at most its reservation, because the input bound below is a true upper bound and the gateway writes the clamped `max_completion_tokens` into the upstream request.
-3. Each hold leaves the counter exactly once. Settle uses `GETDEL`, so a second settle or a settle after expiry finds nothing and changes nothing. Expiry changes no counter.
+3. Each hold leaves the counter exactly once. Settle records its charge on the hold, so a second settle finds the record and changes nothing, and a settle after expiry finds no hold and changes nothing. Expiry changes no counter.
 4. So the real provider cost in a period is at most its counter, which is at most the cap.
 
 Step 2 is the only step that rests on modelling. If it ever fails, settle charges the real excess anyway and returns a flag the gateway logs as an error.
@@ -119,7 +119,7 @@ To see usage in every success case:
 - **Always meter.** The gateway forces `stream_options.include_usage` on streams. When the client didn't ask for it, the meter drops the final usage-only event, so the client sees the stream it asked for.
 - **Drain on disconnect.** The upstream request runs on `context.WithoutCancel(r.Context())` bounded by the 15 minute request lifetime. When the client leaves, the gateway stops writing and keeps reading to the usage chunk. This replaces M1's cancel-on-disconnect. The operator pays for the undelivered rest of a stopped reply, and in return the user's charge and the M4 ledger match the provider's invoice.
 
-Settle runs on a detached context with three attempts over about two seconds. If every attempt fails, the hold expires charged in full.
+Settle runs on a detached context with three attempts over about two seconds. If every attempt fails, the hold expires charged in full. A retry is safe even when an earlier attempt ran and only its reply was lost: the hold stays until its TTL with the first settle's charge, and a replay returns that charge and moves nothing. The same holds for the driver's own retries.
 
 ### Tier pushes
 
@@ -141,7 +141,7 @@ Not in M3: an in-process tier cache, background goroutines, a remaining-budget e
 
 Two design candidates ran, one on Opus and one on Sonnet. A Fable run failed when its usage credits ran out. No cross-judge ran, because every available judge model came from the same vendor as the orchestrator. The base was picked against a rubric: proof soundness, interface depth, moving parts, retry safety, tier race and verification.
 
-- **Base: the Opus candidate.** A hold is a TTL key whose expiry leaves it charged, settle is `GETDEL`, and every tier's quote goes to Lua in one round trip. It has fewer moving parts than the alternative and its scripts had already been run against Redis.
+- **Base: the Opus candidate.** A hold is a TTL key whose expiry leaves it charged, settle marks the hold settled in place, and every tier's quote goes to Lua in one round trip. It has fewer moving parts than the alternative and its scripts had already been run against Redis.
 - **Grafted from the Sonnet candidate:**
   - reserve is idempotent on the hold id;
   - money is exact nano-dollars per token instead of rounded micro-dollars;

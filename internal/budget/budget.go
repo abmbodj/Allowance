@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -154,12 +155,9 @@ func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, erro
 	code, tierName, retryMS := res[0].(int64), res[1].(string), res[3].(int64)
 	switch code {
 	case 0:
-		h.tier, h.maxOut = tierName, res[2].(int64)
-		for _, q := range quotes {
-			if q.tier == tierName {
-				h.reserved = q.amount
-			}
-		}
+		// A replay reports what the first attempt reserved, which a tier push since may
+		// no longer match this request's quote.
+		h.tier, h.maxOut, h.reserved = tierName, res[2].(int64), Nanos(res[4].(int64))
 		return h, nil
 	case 1:
 		return nil, &Refusal{RateLimited, tierName, time.Duration(retryMS) * time.Millisecond}
@@ -208,8 +206,8 @@ const (
 	// Overran means settled, but Charged > Reserved. The excess is charged: the price model
 	// under-reserved, which is a bug to log loudly.
 	Overran SettleResult = "overran"
-	// Expired means settle found no hold, so expiry or an earlier settle already decided
-	// the charge and nothing changed.
+	// Expired means settle found no hold, so expiry already kept the full reservation and
+	// nothing changed.
 	Expired SettleResult = "expired"
 	// Unconfirmed means every settle attempt failed. Charged assumes the hold expires with
 	// the full reservation; if an attempt actually ran, it is off by Reserved - Cost.
@@ -235,8 +233,9 @@ type Receipt struct {
 const settleAttempts = 3
 
 // Settle replaces the reservation with c and reports what the counters kept. A hold
-// settles at most once, so a repeat or a settle after the hold expired changes nothing
-// and returns Expired.
+// settles at most once. A repeat, including a retry after a lost reply, changes nothing
+// and returns the first settle's Result and Charged, whatever c is. A settle after the
+// hold expired changes nothing and returns Expired. Usage and Cost always describe c.
 func (h *Hold) Settle(ctx context.Context, c Charge) Receipt {
 	rec := Receipt{HoldID: h.id, Tier: h.tier, Month: h.month, Reserved: h.reserved, Charged: h.reserved}
 	actual := Nanos(-1)
@@ -245,8 +244,11 @@ func (h *Hold) Settle(ctx context.Context, c Charge) Receipt {
 		actual = 0
 	case chargeActual:
 		u := c.usage
-		rec.Usage, rec.Cost = &u, h.price.cost(u)
-		actual = rec.Cost
+		if cost, ok := h.price.cost(u); ok {
+			rec.Usage, rec.Cost, actual = &u, cost, cost
+		} else {
+			slog.Error("budget: reported usage costs more than 2^53 nano-dollars, so the reservation is kept", "hold", h.id, "usage", u)
+		}
 	}
 	var res []any
 	var err error
@@ -271,11 +273,8 @@ func (h *Hold) Settle(ctx context.Context, c Charge) Receipt {
 	case res[0].(int64) == 0:
 		rec.Result = Expired
 	default:
-		rec.Result, rec.Charged = Settled, rec.Reserved
-		if actual >= 0 {
-			rec.Charged = actual
-		}
-		if res[1].(int64) == 1 {
+		rec.Result, rec.Charged = Settled, Nanos(res[1].(int64))
+		if res[2].(int64) == 1 {
 			rec.Result = Overran
 		}
 	}

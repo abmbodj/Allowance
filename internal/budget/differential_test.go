@@ -102,6 +102,7 @@ type modelHold struct {
 	day, month string
 	state      holdState
 	actual     Nanos
+	violated   bool
 }
 
 // charged is what the hold contributes to its periods: the reservation until it settles,
@@ -222,10 +223,11 @@ func (k settleKind) charge(u Usage) Charge {
 	return [...]Charge{Actual(u), Nothing(), Reserved()}[k]
 }
 
-// settle returns whether the actual cost exceeded the reservation.
+// settle returns whether the actual cost exceeded the reservation. A hold that already
+// settled answers with its first settle's outcome, and an expired one changes nothing.
 func (a *modelAccount) settle(h *modelHold, k settleKind, u Usage) bool {
 	if h.state != live {
-		return false
+		return h.state == settled && h.violated
 	}
 	h.state = settled
 	switch k {
@@ -240,6 +242,7 @@ func (a *modelAccount) settle(h *modelHold, k settleKind, u Usage) bool {
 	if h.actual <= h.amount {
 		return false
 	}
+	h.violated = true
 	a.excess[h.day] += h.actual - h.amount
 	a.excess[h.month] += h.actual - h.amount
 	return true
@@ -542,7 +545,7 @@ func (d *differential) settle(a *modelAccount) {
 	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis %s charged=%d err=%v", h.id, kind, u, before, wantViolated, rec.Result, rec.Charged, rec.Err)
 	want := Settled
 	switch {
-	case before != live:
+	case before == expired:
 		want = Expired
 	case wantViolated:
 		want = Overran
@@ -556,8 +559,12 @@ func (d *differential) settle(a *modelAccount) {
 	if want != Expired && rec.Charged != h.actual {
 		d.fail("receipt charged %d, model charged %d", rec.Charged, h.actual)
 	}
-	if delta := Nanos(monthAfter - monthBefore); delta != rec.Charged-rec.Reserved {
-		d.fail("month counter moved %d, but the receipt says charged %d of reserved %d", delta, rec.Charged, rec.Reserved)
+	wantDelta := rec.Charged - rec.Reserved
+	if before != live {
+		wantDelta = 0
+	}
+	if delta := Nanos(monthAfter - monthBefore); delta != wantDelta {
+		d.fail("month counter moved %d, but the receipt says charged %d of reserved %d after a %s hold", delta, rec.Charged, rec.Reserved, before)
 	}
 	switch before {
 	case settled:
@@ -719,13 +726,15 @@ func (d *differential) check(accounts ...*modelAccount) {
 		if !slices.Equal(gotPeriods, r.periods) {
 			d.fail("%s period keys: redis %v, model %v", a.acct.User, gotPeriods, r.periods)
 		}
-		for _, h := range a.live() {
-			wantHolds = append(wantHolds, h.real.key)
+		for _, h := range a.holds {
+			if h.state != expired {
+				wantHolds = append(wantHolds, h.real.key)
+			}
 		}
 		slices.Sort(gotHolds)
 		slices.Sort(wantHolds)
 		if !slices.Equal(gotHolds, wantHolds) {
-			d.fail("%s live hold keys: redis %v, model %v", a.acct.User, gotHolds, wantHolds)
+			d.fail("%s hold keys (live, or settled and kept to answer a replay): redis %v, model %v", a.acct.User, gotHolds, wantHolds)
 		}
 
 		if r.values == nil {

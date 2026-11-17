@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -250,7 +252,7 @@ func TestSettle(t *testing.T) {
 		return counter(t, rdb, docKey(acct, "d:2026-11-17")), rec
 	}
 
-	t.Run("actual, then repeats change nothing", func(t *testing.T) {
+	t.Run("actual, then repeats return the first charge and change nothing", func(t *testing.T) {
 		acct := account(t, "riven")
 		h := mustAdmit(t, b, acct, small)
 		rec := h.Settle(ctx, Actual(Usage{Output: 10}))
@@ -266,13 +268,24 @@ func TestSettle(t *testing.T) {
 		if len(h.ID()) != 32 {
 			t.Fatalf("hold id %q, want 32 hex characters", h.ID())
 		}
+		if ttl := rdb.PTTL(ctx, h.key).Val(); ttl <= 0 || ttl > DefaultHoldTTL {
+			t.Fatalf("settled hold has ttl %s, want it to expire within the hold lifetime", ttl)
+		}
 		for _, c := range []Charge{Actual(Usage{Output: 50}), Nothing(), Reserved()} {
-			if rec := h.Settle(ctx, c); rec.Result != Expired || rec.Charged != freeAmount {
-				t.Fatalf("repeat settle %+v, want expired with the reservation as the charge", rec)
+			if rec := h.Settle(ctx, c); rec.Result != Settled || rec.Charged != 20_000 {
+				t.Fatalf("repeat settle %+v, want the first settle's result and charge 20000", rec)
 			}
 			if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 20_000 {
 				t.Fatalf("day counter %d after %+v, want the first settle's 20000", got, c)
 			}
+		}
+	})
+	t.Run("a repeat of an overrun is still an overrun", func(t *testing.T) {
+		h := mustAdmit(t, b, account(t, "riven"), small)
+		first := h.Settle(ctx, Actual(Usage{Output: 1000}))
+		again := h.Settle(ctx, Nothing())
+		if first.Result != Overran || again.Result != Overran || again.Charged != 2_000_000 {
+			t.Fatalf("first %+v, repeat %+v, want both overran with charge 2000000", first, again)
 		}
 	})
 	t.Run("nothing refunds", func(t *testing.T) {
@@ -289,6 +302,12 @@ func TestSettle(t *testing.T) {
 		got, rec := settled(t, Actual(Usage{Output: 1000}))
 		if rec.Result != Overran || rec.Charged != 2_000_000 || got != 2_000_000 {
 			t.Fatalf("counter %d, receipt %+v, want 2000000 overran", got, rec)
+		}
+	})
+	t.Run("usage that overflows keeps the reservation", func(t *testing.T) {
+		got, rec := settled(t, Actual(Usage{Output: 1 << 62}))
+		if rec.Result != Settled || rec.Usage != nil || rec.Charged != freeAmount || got != freeAmount {
+			t.Fatalf("counter %d, receipt %+v, want the reservation %d charged and no usage", got, rec, freeAmount)
 		}
 	})
 	t.Run("after expiry keeps the full charge", func(t *testing.T) {
@@ -430,7 +449,7 @@ func TestAdmit_RetryAfterAmbiguousFailureChargesOnce(t *testing.T) {
 	rdb := newClient(t)
 	var evals atomic.Int64
 	flaky := newClient(t)
-	flaky.AddHook(failFirstEval{&evals})
+	flaky.AddHook(lostReply{n: &evals})
 	b := newBudget(t, flaky, redisPolicyHead, clockAt(noon))
 	acct := account(t, "riven")
 
@@ -447,24 +466,138 @@ func TestAdmit_RetryAfterAmbiguousFailureChargesOnce(t *testing.T) {
 	}
 }
 
-// failFirstEval lets the first script call succeed in Redis, then reports a network error, the
-// way a connection that drops after the write looks to the caller.
-type failFirstEval struct{ n *atomic.Int64 }
+// lostReply lets the first script call with the given number of keys (any, when zero)
+// succeed in Redis, runs between, then reports a network error, the way a connection that
+// drops after the write looks to the caller.
+type lostReply struct {
+	n       *atomic.Int64
+	keys    int
+	between func()
+}
 
-func (f failFirstEval) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (f failFirstEval) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+func (l lostReply) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (l lostReply) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return next
 }
-func (f failFirstEval) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (l lostReply) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		if name := cmd.Name(); err != nil || (name != "evalsha" && name != "eval") {
 			return err
 		}
-		if f.n.Add(1) == 1 {
+		if l.keys != 0 && cmd.Args()[2] != l.keys {
+			return err
+		}
+		if l.n.Add(1) == 1 {
+			if l.between != nil {
+				l.between()
+			}
 			err = fmt.Errorf("read tcp: connection reset by peer")
 			cmd.SetErr(err)
 		}
 		return err
+	}
+}
+
+func TestSettle_RetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	var evals atomic.Int64
+	flaky := newClient(t)
+	flaky.AddHook(lostReply{n: &evals, keys: 3})
+	b := newBudget(t, rdb, redisPolicyHead, clockAt(noon))
+	acct := account(t, "riven")
+	h := mustAdmit(t, b, acct, small)
+	h.b = New(Config{Redis: flaky, Policy: b.policy, Now: b.now})
+
+	rec := h.Settle(ctx, Actual(Usage{Output: 1000}))
+	if evals.Load() != 2 {
+		t.Fatalf("settle ran %d times in Redis, want the lost attempt and one retry", evals.Load())
+	}
+	day := counter(t, rdb, docKey(acct, "d:2026-11-17"))
+	if rec.Result != Overran || rec.Charged != 2_000_000 || Nanos(day) != rec.Charged {
+		t.Fatalf("receipt %+v with day counter %d, want overran charging what the counter kept, 2000000", rec, day)
+	}
+}
+
+// dropReply reads the reply to the armed command and then reports EOF, so the command ran
+// in Redis and the driver, not Settle, sees the failure and retries it.
+type dropReply struct {
+	net.Conn
+	armed, dropped *atomic.Bool
+}
+
+func (c dropReply) Read(p []byte) (int, error) {
+	if !c.armed.CompareAndSwap(true, false) {
+		return c.Conn.Read(p)
+	}
+	_, err := c.Conn.Read(p)
+	c.Conn.Close()
+	c.dropped.Store(true)
+	if err != nil {
+		return 0, err
+	}
+	return 0, io.EOF
+}
+
+func TestSettle_DriverRetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	var armed, dropped atomic.Bool
+	opt := *rdb.Options()
+	opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return dropReply{c, &armed, &dropped}, nil
+	}
+	driver := redis.NewClient(&opt)
+	defer driver.Close()
+	b := newBudget(t, driver, redisPolicyHead, clockAt(noon))
+	acct := account(t, "riven")
+	h := mustAdmit(t, b, acct, small)
+	if err := settleScript.Load(ctx, driver).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	armed.Store(true)
+	rec := h.Settle(ctx, Actual(Usage{Output: 10}))
+	if !dropped.Load() {
+		t.Fatal("the reply was never dropped, so the test proved nothing")
+	}
+	day := counter(t, rdb, docKey(acct, "d:2026-11-17"))
+	if rec.Result != Settled || rec.Charged != 20_000 || Nanos(day) != rec.Charged || rec.Err != nil {
+		t.Fatalf("receipt %+v with day counter %d, want settled charging what the counter kept, 20000", rec, day)
+	}
+}
+
+func TestAdmit_ReplayAfterTierPushKeepsTheFirstTierAndAmount(t *testing.T) {
+	ctx := context.Background()
+	rdb := newClient(t)
+	acct := account(t, "riven")
+	pusher := newBudget(t, rdb, redisPolicyHead+proTier, clockAt(noon))
+	var evals atomic.Int64
+	flaky := newClient(t)
+	flaky.AddHook(lostReply{n: &evals, between: func() {
+		if _, err := pusher.SetTier(ctx, acct, TierPush{"pro", 1}); err != nil {
+			t.Error(err)
+		}
+	}})
+	b := newBudget(t, flaky, redisPolicyHead+proTier, clockAt(noon))
+
+	h := mustAdmit(t, b, acct, small)
+	if evals.Load() != 2 {
+		t.Fatalf("script ran %d times, want the reserve and its replay", evals.Load())
+	}
+	if h.Tier() != "free" || h.MaxOutputTokens() != 100 {
+		t.Fatalf("hold under tier %q with max output %d, want the first attempt's free and 100", h.Tier(), h.MaxOutputTokens())
+	}
+	rec := h.Settle(ctx, Reserved())
+	if rec.Tier != "free" || rec.Reserved != freeAmount || rec.Charged != freeAmount {
+		t.Fatalf("receipt %+v, want free tier reserving %d", rec, freeAmount)
+	}
+	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+		t.Fatalf("day counter %d, want the one reservation %d", got, freeAmount)
 	}
 }
