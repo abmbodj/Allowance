@@ -43,6 +43,11 @@ type InputBounds struct {
 // which Admit refuses anyway.
 func (p *Policy) InputBounds(model string) InputBounds { return p.bounds[model] }
 
+func (p *Policy) HasApp(name string) bool {
+	_, ok := p.apps[name]
+	return ok
+}
+
 // price is per token.
 type price struct{ input, cachedInput, output Nanos }
 
