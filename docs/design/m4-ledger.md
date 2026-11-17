@@ -58,7 +58,7 @@ if hold != nil {
     facts := requestFacts{caller: caller, model: chat.Model, stream: chat.Stream,
         status: status, outcome: out, times: t}
     charge, _ := settlement(status, out, meter)
-    g.settles.Go(func() { g.finish(hold, charge, facts) })
+    go func() { defer g.pending.done(); g.finish(hold, charge, facts) }()
 }
 ```
 
@@ -89,8 +89,8 @@ cfg.Metrics = reg
 gw := gateway.New(cfg)
 // ... serve gw on GATEWAY_ADDR, promhttp on METRICS_ADDR ...
 // On SIGTERM, in this order:
-srv.Shutdown(ctx30s)     // in-flight requests finish, so every settle is started
-gw.Wait(ctx15s)          // every settle goroutine has handed its row to the ledger
+srv.Shutdown(ctx30s)     // in-flight requests finish, unless a stream outlasts the 30s
+gw.Wait(ctx15s)          // every admitted request has settled and handed its row to the ledger
 cfg.Ledger.Close(ctx10s) // flush; rows still unwritten at the deadline are logged as dropped
 ```
 
@@ -270,7 +270,7 @@ type Config struct {
 // detached settles: today a SIGTERM can exit before a settle runs.
 type Gateway struct {
     mux     *http.ServeMux
-    settles sync.WaitGroup
+    pending pending // admitted requests, from Admit returning a hold to the end of their settle
     metrics *metrics
     ledger  *ledger.Writer
     // ... existing gateway fields ...
@@ -278,7 +278,9 @@ type Gateway struct {
 
 func New(cfg Config) *Gateway                                     { panic("not implemented") }
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { panic("not implemented") }
-// Wait blocks until every started settle has finished and handed off its row.
+// Wait blocks until every admitted request has settled and handed off its row, or ctx
+// ends. It counts from Admit, not from the start of a settle, so a stream that Shutdown
+// gave up on is still waited for. When ctx ends, the error says how many are unsettled.
 func (g *Gateway) Wait(ctx context.Context) error                 { panic("not implemented") }
 
 // requestTimes are monotonic marks forward and the handler fill in.
@@ -419,6 +421,7 @@ Dollars in Prometheus are float and approximate; exact money lives only in Postg
 | Postgres down long enough to fill 20,000 rows | newest rows past the cap | `rows_total{result="dropped"}`, and each row in full in an ERROR log line (replayable) |
 | Graceful shutdown with Postgres down | rows unwritten at Close's 10s deadline | same ERROR lines and counter |
 | A non-transient insert error (a bug) | only the rows Postgres rejects, after a row-by-row retry | same ERROR lines and counter |
+| A stream still running at Wait's deadline (it outlived Shutdown's 30s and Wait's 15s) | its row, and its hold is charged in full when it expires | ERROR `shutdown left budget holds unsettled`, with the count |
 | Process crash / OOM / SIGKILL | buffered rows (normally under 1s of traffic) plus settles in flight | not by the gateway. By reconciliation only: the provider invoice, or Redis month counters versus `sum(charged_nanos)` per user |
 
 No row is ever double counted: the primary key is the hold id and every insert is `on conflict (id) do nothing`.
@@ -429,7 +432,7 @@ Each PR passes CI on its own and ends in a check.
 
 1. **docs: M4 design** (this file).
 2. **budget: Settle returns a Receipt** (~200 lines). `Hold.ID/Tier`, `Receipt`, `SettleResult`, `Admit` records tier, month and reserved amount. Gateway's `settle` logs from the receipt. Differential test gains a receipt check (Charged equals the counter delta). Check: `go test -race ./internal/budget`.
-3. **gateway: wait for settles on shutdown** (~120). `New` returns `*Gateway`, `Wait`, main shutdown order. Check: a test that shuts down mid-stream and sees the hold settled.
+3. **gateway: wait for settles on shutdown** (~200). `New` returns `*Gateway`, `Wait` counting from Admit, main's `drain` (Shutdown, then Wait). Check: a test that shuts down mid-stream and sees the hold settled, one where Shutdown times out and Wait reports the open stream until it settles, and a test of `drain`'s order.
 4. **ledger: schema, Row and insert** (~300). Migration, `Row`, `columns`, `insert`, testcontainers Postgres test: insert a batch twice, assert one copy; NULL and CHECK cases; insert through `QueryExecModeExec`.
 5. **ledger: the writer** (~350). Buffer, flusher, retry classes, row-by-row poison isolation, drop logging, `Close`, nil-safe `Add`, its metrics. Check: fake-querier tests for retry, overflow, poison rows and Close flush, plus one testcontainers outage test.
 6. **gateway: metrics** (~380). `metrics.go`, `requestTimes` in `forward`, `newRow`, `observeRequest/observeRow/observeRefusal`, `METRICS_ADDR` listener. Check: registry scraped with `testutil` after mock-provider requests, including overhead that excludes a 200ms mock TTFB, and a test that fails on any `end_user` label.

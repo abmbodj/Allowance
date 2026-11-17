@@ -50,7 +50,11 @@ type appKey struct {
 	app  string
 }
 
-type gateway struct {
+// Gateway is the HTTP handler. Settles run detached from the request, so shutdown calls
+// Wait after the server drains to let every admitted request finish its settle.
+type Gateway struct {
+	mux             *http.ServeMux
+	pending         pending
 	completionsURL  string
 	upstreamKey     string
 	appKeys         []appKey
@@ -60,8 +64,8 @@ type gateway struct {
 	policy          *budget.Policy
 }
 
-func New(cfg Config) http.Handler {
-	g := &gateway{
+func New(cfg Config) *Gateway {
+	g := &Gateway{
 		completionsURL:  strings.TrimRight(cfg.UpstreamBaseURL, "/") + "/v1/chat/completions",
 		upstreamKey:     cfg.UpstreamKey,
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
@@ -78,16 +82,23 @@ func New(cfg Config) http.Handler {
 		g.appKeys = append(g.appKeys, appKey{sha256.Sum256([]byte(key)), app})
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
+	g.mux = http.NewServeMux()
+	g.mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
 	if g.budget != nil {
-		mux.HandleFunc("PUT /v1/end-users/{id}/tier", g.putTier)
+		g.mux.HandleFunc("PUT /v1/end-users/{id}/tier", g.putTier)
 	}
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	g.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
-	return mux
+	return g
 }
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.ServeHTTP(w, r) }
+
+// Wait blocks until every request that was admitted has settled, including those still
+// streaming after http.Server.Shutdown gave up, or until ctx ends. The error then says how
+// many have not: each of their holds expires charged in full.
+func (g *Gateway) Wait(ctx context.Context) error { return g.pending.wait(ctx) }
 
 // newTransport has no overall deadline because streamed completions can run for minutes.
 func newTransport() *http.Transport {
@@ -104,7 +115,7 @@ func newTransport() *http.Transport {
 // endUserIDPattern excludes ':' because end user IDs become colon-separated Redis keys.
 var endUserIDPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,128}$`)
 
-func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
+func (g *Gateway) authenticate(r *http.Request) (Caller, *apiError) {
 	app, apiErr := g.authenticateApp(r)
 	if apiErr != nil {
 		return Caller{}, apiErr
@@ -119,7 +130,7 @@ func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
 	return Caller{App: app, EndUserID: user}, nil
 }
 
-func (g *gateway) authenticateApp(r *http.Request) (string, *apiError) {
+func (g *Gateway) authenticateApp(r *http.Request) (string, *apiError) {
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	token = strings.TrimLeft(token, " ")
 	if !strings.EqualFold(scheme, "Bearer") || token == "" {
@@ -139,7 +150,7 @@ func (g *gateway) authenticateApp(r *http.Request) (string, *apiError) {
 	return app, nil
 }
 
-func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
+func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	caller, apiErr := g.authenticate(r)
 	if apiErr != nil {
@@ -180,6 +191,7 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeBudgetError(w, r, err, who)
 			return
 		}
+		g.pending.add()
 		body, meter = chat.Rewrite(hold.MaxOutputTokens()), chat.Meter()
 	}
 
@@ -189,7 +201,10 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if hold != nil {
 		charge, label := settlement(status, out, meter)
 		attrs = append(attrs, "model", chat.Model, "charge", label)
-		go settle(hold, charge, who)
+		go func() {
+			defer g.pending.done()
+			settle(hold, charge, who)
+		}()
 	}
 	if err != nil {
 		level, attrs = slog.LevelWarn, append(attrs, "err", err)
@@ -220,7 +235,7 @@ const (
 // forward returns the status sent to the client (0 if none), how the request ended, and
 // the upstream error behind an upstream outcome. A departed client doesn't cancel the
 // upstream request: forward reads it to the end so the meter sees the usage report.
-func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter) (int, outcome, error) {
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter) (int, outcome, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.completionsURL, bytes.NewReader(body))

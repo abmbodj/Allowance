@@ -109,6 +109,11 @@ func newRedis(t *testing.T, url string) *redis.Client {
 // budgetGateway serves a gateway with budgets on rdb in front of upstream.
 func budgetGateway(t *testing.T, upstream http.Handler, rdb *redis.Client) *httptest.Server {
 	t.Helper()
+	return serve(t, gateway.New(budgetConfig(t, upstream, rdb)))
+}
+
+func budgetConfig(t *testing.T, upstream http.Handler, rdb *redis.Client) gateway.Config {
+	t.Helper()
 	policy, err := budget.ParsePolicy([]byte(testPolicy))
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +122,7 @@ func budgetGateway(t *testing.T, upstream http.Handler, rdb *redis.Client) *http
 	cfg.AppKeys[ghostKey] = "ghost"
 	cfg.Policy = policy
 	cfg.Budget = budget.New(budget.Config{Redis: rdb, Policy: policy})
-	return serve(t, gateway.New(cfg))
+	return cfg
 }
 
 // newUser is unique per call, so tests sharing the container never share counters.
@@ -365,6 +370,82 @@ func TestBudget_ClientDisconnectDrainsAndChargesActual(t *testing.T) {
 		t.Fatal("the client's departure cancelled the upstream request")
 	}
 	waitCounter(t, rdb, user, usageCost)
+}
+
+func TestBudget_ShutdownMidStreamWaitsForSettle(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	up := newUsageUpstream()
+	up.release = make(chan struct{})
+	cfg := budgetConfig(t, up, rdb)
+	cfg.Budget = budget.New(budget.Config{Redis: slowRedis{rdb}, Policy: cfg.Policy})
+	gw := gateway.New(cfg)
+	srv := serve(t, gw)
+	user := newUser(t)
+
+	resp := post(t, t.Context(), srv, `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}`, user)
+	body := bufio.NewReader(resp.Body)
+	if _, err := body.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	shutdown := make(chan error)
+	go func() { shutdown <- srv.Config.Shutdown(t.Context()) }()
+	time.Sleep(100 * time.Millisecond)
+	close(up.release)
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("shutdown cut the stream: %v", err)
+	}
+	if err := <-shutdown; err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := dayCounter(t, rdb, "riven", user); got != usageCost {
+		t.Fatalf("day counter right after Wait = %d, want the settled cost %d", got, usageCost)
+	}
+}
+
+func TestBudget_WaitCoversStreamsCutOffByAShutdownTimeout(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	up := newUsageUpstream()
+	up.release = make(chan struct{})
+	gw := gateway.New(budgetConfig(t, up, rdb))
+	srv := serve(t, gw)
+	user := newUser(t)
+
+	resp := post(t, t.Context(), srv, `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}`, user)
+	body := bufio.NewReader(resp.Body)
+	if _, err := body.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := srv.Config.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown returned %v, want it to time out on the open stream", err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelWait()
+	err := gw.Wait(waitCtx)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "1 budgeted requests") {
+		t.Fatalf("wait returned %v while a stream was open, want a timeout naming the 1 unsettled request", err)
+	}
+
+	close(up.release)
+	io.ReadAll(body)
+	if err := gw.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := dayCounter(t, rdb, "riven", user); got != usageCost {
+		t.Fatalf("day counter right after Wait = %d, want the settled cost %d", got, usageCost)
+	}
+}
+
+// slowRedis delays every script, so a settle is still running when the server finishes.
+type slowRedis struct{ *redis.Client }
+
+func (r slowRedis) EvalSha(ctx context.Context, sha string, keys []string, args ...any) *redis.Cmd {
+	time.Sleep(300 * time.Millisecond)
+	return r.Client.EvalSha(ctx, sha, keys, args...)
 }
 
 func TestBudget_UpstreamErrorChargesNothing(t *testing.T) {

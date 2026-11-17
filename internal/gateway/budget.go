@@ -90,7 +90,7 @@ func setRetryAfter(w http.ResponseWriter, d time.Duration) {
 	w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(d.Seconds())), 10))
 }
 
-func (g *gateway) putTier(w http.ResponseWriter, r *http.Request) {
+func (g *Gateway) putTier(w http.ResponseWriter, r *http.Request) {
 	app, apiErr := g.authenticateApp(r)
 	if apiErr != nil {
 		apiErr.write(w)
