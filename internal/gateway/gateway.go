@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/abmbodj/allowance/internal/budget"
+	"github.com/abmbodj/allowance/internal/ledger"
 	"github.com/abmbodj/allowance/internal/openai"
 )
 
@@ -47,6 +48,8 @@ type Config struct {
 	Policy *budget.Policy
 	// Metrics receives the gateway's collectors. Required; tests pass prometheus.NewRegistry().
 	Metrics prometheus.Registerer
+	// Ledger records every admitted request. Nil disables the ledger.
+	Ledger *ledger.Writer
 }
 
 type appKey struct {
@@ -60,6 +63,7 @@ type Gateway struct {
 	mux             *http.ServeMux
 	pending         pending
 	metrics         *metrics
+	ledger          *ledger.Writer
 	completionsURL  string
 	upstreamKey     string
 	appKeys         []appKey
@@ -77,6 +81,7 @@ func New(cfg Config) *Gateway {
 		budget:          cfg.Budget,
 		policy:          cfg.Policy,
 		metrics:         newMetrics(cfg.Metrics),
+		ledger:          cfg.Ledger,
 		client: &http.Client{
 			Transport: newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {

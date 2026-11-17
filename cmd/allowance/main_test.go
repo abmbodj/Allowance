@@ -31,6 +31,24 @@ func TestLoadBudgetEnv(t *testing.T) {
 	}
 }
 
+func TestLoadLedgerEnv(t *testing.T) {
+	for _, tc := range []struct {
+		db      string
+		budgets bool
+		ok      bool
+	}{
+		{"", false, true},
+		{"", true, true},
+		{"postgres://localhost/allowance", true, true},
+		{"postgres://localhost/allowance", false, false},
+	} {
+		env := map[string]string{"DATABASE_URL": tc.db}
+		if _, err := loadLedgerEnv(func(k string) string { return env[k] }, tc.budgets); (err == nil) != tc.ok {
+			t.Errorf("DATABASE_URL=%q budgets=%v: err = %v, want accepted = %v", tc.db, tc.budgets, err, tc.ok)
+		}
+	}
+}
+
 func TestOpenBudgetFailsFast(t *testing.T) {
 	const example = "../../config/policy.example.yaml"
 	bad := filepath.Join(t.TempDir(), "bad.yaml")
