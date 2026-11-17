@@ -203,26 +203,32 @@ func TestInsert_WritesEachRowOnce(t *testing.T) {
 func TestInsert_RejectsRowsTheChecksForbid(t *testing.T) {
 	ctx := context.Background()
 	pool := execPool(t)
-	for name, edit := range map[string]func(*Row){
-		"unknown outcome":           func(r *Row) { r.Outcome = "lost" },
-		"unknown settle":            func(r *Row) { r.Settle = "maybe" },
-		"usage without a cost":      func(r *Row) { r.CostNanos = nil },
-		"cost without usage":        func(r *Row) { r.Usage = nil },
-		"negative tokens":           func(r *Row) { r.Usage = &budget.Usage{Output: -1} },
-		"negative charged":          func(r *Row) { r.ChargedNanos = -1 },
-		"hold id that is not a key": func(r *Row) { r.ID = "not-hex" },
+	for name, tc := range map[string]struct {
+		edit       func(*Row)
+		code, name string
+	}{
+		"unknown outcome":           {func(r *Row) { r.Outcome = "lost" }, "23514", "requests_outcome_check"},
+		"unknown settle":            {func(r *Row) { r.Settle = "maybe" }, "23514", "requests_settle_check"},
+		"usage without a cost":      {func(r *Row) { r.CostNanos = nil }, "23514", "requests_check"},
+		"cost without usage":        {func(r *Row) { r.Usage = nil }, "23514", "requests_check"},
+		"negative tokens":           {func(r *Row) { r.Usage = &budget.Usage{Output: -1} }, "23514", "requests_output_tokens_check"},
+		"negative cost":             {func(r *Row) { r.CostNanos = ptr(budget.Nanos(-5)) }, "23514", "requests_cost_nanos_check"},
+		"negative charged":          {func(r *Row) { r.ChargedNanos = -1 }, "23514", "requests_charged_nanos_check"},
+		"hold id that is not a key": {func(r *Row) { r.ID = "not-hex" }, "22P02", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := fullRow()
-			edit(&bad)
+			tc.edit(&bad)
 			good := fullRow()
 			_, err := insert(ctx, pool, []Row{good, bad})
 			var pgErr *pgconn.PgError
-			if !errors.As(err, &pgErr) || (pgErr.Code[:2] != "23" && pgErr.Code[:2] != "22") {
-				t.Fatalf("insert err %v, want a data or constraint error", err)
+			if !errors.As(err, &pgErr) || pgErr.Code != tc.code || pgErr.ConstraintName != tc.name {
+				t.Fatalf("insert err %v, want SQLSTATE %s on constraint %q", err, tc.code, tc.name)
 			}
 			var n int
-			pool.QueryRow(ctx, "select count(*) from allowance.requests where id = $1::uuid", good.ID).Scan(&n)
+			if err := pool.QueryRow(ctx, "select count(*) from allowance.requests where id = $1::uuid", good.ID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
 			if n != 0 {
 				t.Fatal("a rejected batch wrote its good row")
 			}
