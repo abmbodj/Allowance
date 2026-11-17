@@ -51,7 +51,8 @@ func (f *fakeDB) written() int {
 	return len(f.ids)
 }
 
-var fast = options{buffer: 100, batch: 10, interval: 10 * time.Millisecond, statementTimeout: time.Second}
+var fast = options{buffer: 100, batch: 10, interval: 10 * time.Millisecond,
+	minBackoff: time.Millisecond, backoff: 5 * time.Millisecond, statementTimeout: time.Second}
 
 func fakeWriter(t *testing.T, opt options, fail func(context.Context, int, []string) error) (*Writer, *fakeDB, *prometheus.Registry) {
 	t.Helper()
@@ -115,6 +116,27 @@ func closeWithin(t *testing.T, w *Writer, d time.Duration) error {
 	return w.Close(ctx)
 }
 
+func TestWriter_RetriesTransientErrorsUntilWritten(t *testing.T) {
+	w, db, reg := fakeWriter(t, fast, func(_ context.Context, call int, _ []string) error {
+		if call <= 3 {
+			return &pgconn.PgError{Code: "08006", Message: "connection failure"}
+		}
+		return nil
+	})
+	for range 10 {
+		w.Add(fullRow())
+	}
+	if err := closeWithin(t, w, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if db.written() != 10 || metric(t, reg, "allowance_ledger_rows_total", "written") != 10 {
+		t.Fatalf("wrote %d rows, want 10", db.written())
+	}
+	if got := metric(t, reg, "allowance_ledger_flush_seconds", "retry"); got != 3 {
+		t.Fatalf("%v retried statements, want 3", got)
+	}
+}
+
 func TestWriter_FullBufferDropsAndLogsTheRow(t *testing.T) {
 	drops := captureDrops(t)
 	started, release := make(chan struct{}), make(chan struct{})
@@ -151,6 +173,35 @@ func TestWriter_FullBufferDropsAndLogsTheRow(t *testing.T) {
 		if !strings.Contains(lines[0], col) {
 			t.Fatalf("drop log line lacks %s, so the row can't be replayed:\n%s", col, lines[0])
 		}
+	}
+}
+
+func TestWriter_PoisonRowIsDroppedAlone(t *testing.T) {
+	drops := captureDrops(t)
+	poison := fullRow()
+	w, db, reg := fakeWriter(t, fast, func(_ context.Context, _ int, ids []string) error {
+		for _, id := range ids {
+			if id == poison.ID {
+				return &pgconn.PgError{Code: "23514", Message: "check constraint"}
+			}
+		}
+		return nil
+	})
+	w.Add(fullRow())
+	w.Add(fullRow())
+	w.Add(poison)
+	w.Add(fullRow())
+	if err := closeWithin(t, w, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if db.written() != 3 || db.ids[poison.ID] {
+		t.Fatalf("wrote %d rows (poison written: %v), want the 3 good rows", db.written(), db.ids[poison.ID])
+	}
+	if lines := drops(); len(lines) != 1 || !strings.Contains(lines[0], poison.ID) || !strings.Contains(lines[0], "reason=rejected") {
+		t.Fatalf("drop log lines %q, want one for the poison row", lines)
+	}
+	if got := metric(t, reg, "allowance_ledger_rows_total", "dropped"); got != 1 {
+		t.Fatalf("dropped %v, want 1", got)
 	}
 }
 
