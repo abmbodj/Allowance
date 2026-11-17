@@ -137,6 +137,33 @@ func TestWriter_RetriesTransientErrorsUntilWritten(t *testing.T) {
 	}
 }
 
+func TestWriter_MissingGrantIsRetriedLoudlyNotDropped(t *testing.T) {
+	logs := &logLines{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	w, db, reg := fakeWriter(t, fast, func(_ context.Context, call int, _ []string) error {
+		if call <= 3 {
+			return &pgconn.PgError{Code: "42501", Message: "permission denied for table requests"}
+		}
+		return nil
+	})
+	for range 10 {
+		w.Add(fullRow())
+	}
+	if err := closeWithin(t, w, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if db.written() != 10 || metric(t, reg, "allowance_ledger_rows_total", "dropped") != 0 {
+		t.Fatalf("wrote %d rows, dropped %v, want all 10 written once the grant exists", db.written(), metric(t, reg, "allowance_ledger_rows_total", "dropped"))
+	}
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	if out := logs.buf.String(); !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "grant usage on schema allowance") || strings.Contains(out, "ledger row dropped") {
+		t.Fatalf("logs %q, want an ERROR naming the grant and no dropped row", out)
+	}
+}
+
 func TestWriter_FullBufferDropsAndLogsTheRow(t *testing.T) {
 	drops := captureDrops(t)
 	started, release := make(chan struct{}), make(chan struct{})

@@ -223,7 +223,11 @@ func (w *Writer) flush(batch []entry) []entry {
 			return batch
 		case transient(err):
 			w.flushes.WithLabelValues("retry").Observe(time.Since(start).Seconds())
-			slog.Warn("ledger insert failed; retrying", "rows", len(rows), "backoff", backoff, "err", err)
+			if isMissingGrant(err) {
+				slog.Error("ledger insert denied: grant usage on schema allowance and insert on allowance.requests to the DATABASE_URL role; rows wait in memory until then", "rows", len(rows), "backoff", backoff, "err", err)
+			} else {
+				slog.Warn("ledger insert failed; retrying", "rows", len(rows), "backoff", backoff, "err", err)
+			}
 			select {
 			case <-time.After(backoff):
 			case <-w.stopped.Done():
@@ -248,10 +252,15 @@ func (w *Writer) flush(batch []entry) []entry {
 }
 
 // transient errors are worth retrying: anything that isn't the server rejecting the
-// statement, plus the server's connection, transaction, resource and operator classes.
+// statement, plus the server's connection, transaction, resource and operator classes. A
+// missing grant (SQLSTATE 42501) is also transient: it rejects every row alike, so it is
+// the operator's to fix, and dropping rows one by one would lose all of them.
 func transient(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
+		return true
+	}
+	if isMissingGrant(err) {
 		return true
 	}
 	switch pgErr.Code[:2] {
@@ -259,6 +268,11 @@ func transient(err error) bool {
 		return true
 	}
 	return false
+}
+
+func isMissingGrant(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
 }
 
 func (w *Writer) drop(r Row, reason string, err error) {
