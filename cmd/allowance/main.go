@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/abmbodj/allowance/internal/budget"
@@ -43,6 +46,21 @@ func main() {
 		}
 	}
 
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	cfg.Metrics = reg
+	metricsAddr := cmp.Or(os.Getenv("METRICS_ADDR"), ":9464")
+	if metricsAddr != "off" {
+		// A separate listener keeps metrics off the public port.
+		ms := &http.Server{Addr: metricsAddr, Handler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := ms.ListenAndServe(); err != nil {
+				slog.Error("metrics listener failed", "addr", metricsAddr, "err", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	gw := gateway.New(cfg)
 	srv := &http.Server{
 		Addr:              addr,
@@ -61,7 +79,7 @@ func main() {
 		drain(srv, gw.Wait, serverDrainTimeout, settleDrainTimeout)
 	}()
 
-	slog.Info("gateway listening", "addr", addr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
+	slog.Info("gateway listening", "addr", addr, "metrics", metricsAddr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)

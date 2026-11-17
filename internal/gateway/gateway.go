@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/openai"
 )
@@ -43,6 +45,8 @@ type Config struct {
 	// Budget caps each end user's spend under Policy. Nil forwards requests unmetered.
 	Budget *budget.Budget
 	Policy *budget.Policy
+	// Metrics receives the gateway's collectors. Required; tests pass prometheus.NewRegistry().
+	Metrics prometheus.Registerer
 }
 
 type appKey struct {
@@ -55,6 +59,7 @@ type appKey struct {
 type Gateway struct {
 	mux             *http.ServeMux
 	pending         pending
+	metrics         *metrics
 	completionsURL  string
 	upstreamKey     string
 	appKeys         []appKey
@@ -71,6 +76,7 @@ func New(cfg Config) *Gateway {
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
 		budget:          cfg.Budget,
 		policy:          cfg.Policy,
+		metrics:         newMetrics(cfg.Metrics),
 		client: &http.Client{
 			Transport: newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -151,12 +157,15 @@ func (g *Gateway) authenticateApp(r *http.Request) (string, *apiError) {
 }
 
 func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
+	t := requestTimes{start: time.Now()}
 	caller, apiErr := g.authenticate(r)
 	if apiErr != nil {
 		apiErr.write(w)
 		return
 	}
+	inflight := g.metrics.inflight.WithLabelValues(caller.App)
+	inflight.Inc()
+	defer inflight.Dec()
 	rc := http.NewResponseController(w)
 	rc.SetReadDeadline(time.Now().Add(g.bodyReadTimeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
@@ -174,6 +183,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Cleared only on success: after a failed read, net/http drains the rest of the body
 	// before replying, and the expired deadline keeps that drain from blocking the reply.
 	rc.SetReadDeadline(time.Time{})
+	t.bodyRead = time.Now()
 
 	who := []any{"app", caller.App, "end_user", caller.EndUserID}
 	var (
@@ -188,6 +198,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		acct := budget.Account{App: caller.App, User: caller.EndUserID}
 		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand(g.policy.InputBounds(chat.Model))); err != nil {
+			g.metrics.observeRefusal(caller.App, err)
 			writeBudgetError(w, r, err, who)
 			return
 		}
@@ -195,15 +206,19 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		body, meter = chat.Rewrite(hold.MaxOutputTokens()), chat.Meter()
 	}
 
-	status, out, err := g.forward(w, r, body, meter)
+	status, out, err := g.forward(w, r, body, meter, &t)
 	level := slog.LevelInfo
-	attrs := append(who, "status", status, "outcome", out, "duration", time.Since(start))
-	if hold != nil {
+	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start))
+	if hold == nil {
+		g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
+	} else {
+		g.metrics.observeRequest(caller.App, hold.Tier(), chat.Model, chat.Stream, status, out, t)
 		charge, label := settlement(status, out, meter)
 		attrs = append(attrs, "model", chat.Model, "charge", label)
+		f := requestFacts{caller: caller, model: chat.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
 		go func() {
 			defer g.pending.done()
-			settle(hold, charge, who)
+			g.finish(hold, charge, f)
 		}()
 	}
 	if err != nil {
@@ -235,7 +250,8 @@ const (
 // forward returns the status sent to the client (0 if none), how the request ended, and
 // the upstream error behind an upstream outcome. A departed client doesn't cancel the
 // upstream request: forward reads it to the end so the meter sees the usage report.
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter) (int, outcome, error) {
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter, t *requestTimes) (int, outcome, error) {
+	defer func() { t.end = time.Now() }()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.completionsURL, bytes.NewReader(body))
@@ -249,6 +265,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m
 		req.Header.Set("Accept", accept)
 	}
 
+	t.upstreamReq = time.Now()
 	resp, err := g.client.Do(req)
 	if err != nil {
 		errUpstream.write(w)
@@ -278,13 +295,21 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
+		if n > 0 && t.firstByte.IsZero() {
+			t.firstByte = time.Now()
+		}
 		p := buf[:n]
 		if m != nil {
+			mark := time.Now()
 			p = m.Filter(p)
+			t.filter += time.Since(mark)
 		}
 		send(p)
 		if readErr == io.EOF && m != nil {
-			send(m.End())
+			mark := time.Now()
+			end := m.End()
+			t.filter += time.Since(mark)
+			send(end)
 		}
 		switch {
 		case readErr == nil:
