@@ -1,6 +1,7 @@
 package budget
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -62,8 +63,19 @@ func TestParsePolicy_PricesAreExactNanosPerToken(t *testing.T) {
 		{"gpt-5.4", Usage{CachedInput: 1}, 2500},
 		{"gpt-5.4", Usage{Output: 1}, 15_000},
 	} {
-		if got := p.prices[tc.model].cost(tc.usage); got != tc.want {
-			t.Errorf("%s %+v cost %d, want %d", tc.model, tc.usage, got, tc.want)
+		if got, ok := p.prices[tc.model].cost(tc.usage); !ok || got != tc.want {
+			t.Errorf("%s %+v cost %d, %t, want %d", tc.model, tc.usage, got, ok, tc.want)
+		}
+	}
+	for _, u := range []Usage{
+		{Output: 1 << 62},
+		{Input: math.MaxInt64},
+		{Output: 1 << 50},
+		{Input: 1 << 52, CachedInput: 1 << 52, Output: 1 << 52},
+		{Output: -1},
+	} {
+		if got, ok := p.prices["gpt-5.4-mini"].cost(u); ok {
+			t.Errorf("%+v cost %d, want it rejected as overflowing or negative", u, got)
 		}
 	}
 }

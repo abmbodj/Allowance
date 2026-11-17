@@ -125,11 +125,13 @@ const (
     // Overran: settled, but Charged > Reserved. The excess is charged. The price model
     // under-reserved, which M3 treats as a bug to log loudly.
     Overran SettleResult = "overran"
-    // Expired: settle found no hold, so expiry already kept the full reservation.
+    // Expired: settle found no hold, so expiry already kept the full reservation. A hold
+    // that already settled is never Expired: it answers with its first Result.
     Expired SettleResult = "expired"
     // Unconfirmed: every settle attempt failed. If the hold is still in Redis, expiry will
     // keep the full reservation; if one attempt actually ran, Charged is wrong by
-    // Reserved - Cost. Charged assumes expiry, the conservative side.
+    // Reserved - Cost. Charged assumes expiry, the conservative side. A lost reply on
+    // one attempt is not this case: the next attempt replays and returns the first result.
     Unconfirmed SettleResult = "unconfirmed"
 )
 
@@ -151,12 +153,20 @@ type Receipt struct {
 }
 
 // Settle replaces the reservation with c and reports what the counters kept.
-// Idempotent as before: a second call returns Result Expired and changes nothing.
+// Idempotent: a second call, or a retry after a lost reply, changes nothing and returns
+// the first call's Result and Charged. A call after expiry returns Expired.
 func (h *Hold) Settle(ctx context.Context, c Charge) Receipt { panic("not implemented") }
 // ErrBoundViolated is removed: Overran carries it.
 ```
 
-`Admit` fills `tier` from `res[1]` and `reserved` from the quote whose `tier` matches (the quotes slice is already in hand). `settle.lua` is unchanged.
+`Admit` fills `tier`, `maxOut` and `reserved` from reserve.lua's reply (`res[1]`, `res[2]`, `res[4]`), not from its own quotes. A reserve replayed after a lost reply, with a tier push in between, then keeps the tier and amount the hold was created with.
+
+The two scripts change so that the receipt is exact on every path:
+
+- `reserve.lua` stores the hold as a hash `{a: amount, t: tier, m: max_out}` and returns the stored values when the hold already exists.
+- `settle.lua` no longer deletes the hold. The first settle adds `s` (charged) and `v` (bound violated) to the hash, which keeps its TTL, and returns `{1, charged, violated}`. A replay finds `s` and returns `{2, charged, violated}` without touching a counter. `{0, 0, 0}` means the hold is gone: it expired. Go sets `Charged` from the reply, so a retried settle, whether Settle's own loop or go-redis's internal retry re-sent it after a lost reply, reports what the counters kept.
+
+`Settle` also keeps the reservation when `Actual` usage prices above 2^53 nano-dollars (or is negative), as for an inconsistent report, and logs it. That keeps `Cost` non-negative for the ledger's `check (cost_nanos >= 0)` and the counters exact in Lua.
 
 ### `internal/ledger` (new, about 250 lines plus tests)
 

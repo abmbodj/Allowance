@@ -96,11 +96,13 @@ type modelHold struct {
 	id         string
 	real       *Hold
 	demand     Demand
+	tier       string
 	amount     Nanos
 	maxOut     int64
 	day, month string
 	state      holdState
 	actual     Nanos
+	violated   bool
 }
 
 // charged is what the hold contributes to its periods: the reservation until it settles,
@@ -198,7 +200,7 @@ func (a *modelAccount) admit(v view, d Demand, now time.Time) (admitResult, *mod
 	if c[month]+amount > t.monthCap {
 		return admitResult{Kind: MonthCap, Tier: name, RetryAfter: startOfNextMonth(now).Sub(now)}, nil
 	}
-	h := &modelHold{demand: d, amount: amount, maxOut: out, day: day, month: month}
+	h := &modelHold{demand: d, tier: name, amount: amount, maxOut: out, day: day, month: month}
 	a.holds = append(a.holds, h)
 	a.ceiling[day] = max(a.ceiling[day], t.dayCap)
 	a.ceiling[month] = max(a.ceiling[month], t.monthCap)
@@ -221,10 +223,11 @@ func (k settleKind) charge(u Usage) Charge {
 	return [...]Charge{Actual(u), Nothing(), Reserved()}[k]
 }
 
-// settle returns whether the actual cost exceeded the reservation.
+// settle returns whether the actual cost exceeded the reservation. A hold that already
+// settled answers with its first settle's outcome, and an expired one changes nothing.
 func (a *modelAccount) settle(h *modelHold, k settleKind, u Usage) bool {
 	if h.state != live {
-		return false
+		return h.state == settled && h.violated
 	}
 	h.state = settled
 	switch k {
@@ -239,6 +242,7 @@ func (a *modelAccount) settle(h *modelHold, k settleKind, u Usage) bool {
 	if h.actual <= h.amount {
 		return false
 	}
+	h.violated = true
 	a.excess[h.day] += h.actual - h.amount
 	a.excess[h.month] += h.actual - h.amount
 	return true
@@ -476,7 +480,15 @@ func (d *differential) admit(a *modelAccount) {
 		d.seen["admitted under default after stored tier left config"]++
 	}
 	if v.name == "short-ttl" {
-		time.Sleep(15 * time.Millisecond)
+		// Wait for Redis to drop the key rather than for a fixed margin over the TTL, which
+		// a loaded machine can overrun.
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if n, err := d.rdb.Exists(d.ctx, h.key).Result(); err == nil && n == 0 {
+				break
+			} else if time.Now().After(deadline) {
+				d.fail("hold %s still exists %s after its 10ms TTL (exists %d, err %v)", mh.id, time.Since(deadline.Add(-5*time.Second)), n, err)
+			}
+		}
 		mh.state = expired
 		d.seen["expired by ttl"]++
 		d.log("hold %s expired by its 10ms TTL", mh.id)
@@ -535,14 +547,32 @@ func (d *differential) settle(a *modelAccount) {
 	day, month := periodKeys(a.acct, now)
 	wantViolated := a.settle(h, kind, u)
 
-	err := h.real.Settle(d.ctx, kind.charge(u))
-	gotViolated := errors.Is(err, ErrBoundViolated)
-	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis err=%v", h.id, kind, u, before, wantViolated, err)
-	if err != nil && !gotViolated {
-		d.fail("settle returned an unexpected error: %v", err)
+	monthBefore, _ := d.rdb.Get(d.ctx, h.month).Int64()
+	rec := h.real.Settle(d.ctx, kind.charge(u))
+	monthAfter, _ := d.rdb.Get(d.ctx, h.month).Int64()
+	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis %s charged=%d err=%v", h.id, kind, u, before, wantViolated, rec.Result, rec.Charged, rec.Err)
+	want := Settled
+	switch {
+	case before == expired:
+		want = Expired
+	case wantViolated:
+		want = Overran
 	}
-	if gotViolated != wantViolated {
-		d.fail("settle bound violation: redis %t, model %t", gotViolated, wantViolated)
+	if rec.Result != want {
+		d.fail("settle result: redis %s, model %s", rec.Result, want)
+	}
+	if rec.HoldID != h.real.ID() || rec.Tier != h.tier || rec.Reserved != h.amount {
+		d.fail("receipt names hold %s tier %q reserved %d, want %s %q %d", rec.HoldID, rec.Tier, rec.Reserved, h.real.ID(), h.tier, h.amount)
+	}
+	if want != Expired && rec.Charged != h.actual {
+		d.fail("receipt charged %d, model charged %d", rec.Charged, h.actual)
+	}
+	wantDelta := rec.Charged - rec.Reserved
+	if before != live {
+		wantDelta = 0
+	}
+	if delta := Nanos(monthAfter - monthBefore); delta != wantDelta {
+		d.fail("month counter moved %d, but the receipt says charged %d of reserved %d after a %s hold", delta, rec.Charged, rec.Reserved, before)
 	}
 	switch before {
 	case settled:
@@ -704,13 +734,31 @@ func (d *differential) check(accounts ...*modelAccount) {
 		if !slices.Equal(gotPeriods, r.periods) {
 			d.fail("%s period keys: redis %v, model %v", a.acct.User, gotPeriods, r.periods)
 		}
-		for _, h := range a.live() {
-			wantHolds = append(wantHolds, h.real.key)
+		for _, h := range a.holds {
+			if h.state != expired {
+				wantHolds = append(wantHolds, h.real.key)
+			}
 		}
 		slices.Sort(gotHolds)
 		slices.Sort(wantHolds)
 		if !slices.Equal(gotHolds, wantHolds) {
-			d.fail("%s live hold keys: redis %v, model %v", a.acct.User, gotHolds, wantHolds)
+			var extra, missing []string
+			for _, k := range gotHolds {
+				if !slices.Contains(wantHolds, k) {
+					for _, h := range a.holds {
+						if h.real != nil && h.real.key == k {
+							k = fmt.Sprintf("%s (model %s, ttl %s)", h.id, h.state, d.rdb.PTTL(d.ctx, k).Val())
+						}
+					}
+					extra = append(extra, k)
+				}
+			}
+			for _, k := range wantHolds {
+				if !slices.Contains(gotHolds, k) {
+					missing = append(missing, k)
+				}
+			}
+			d.fail("%s hold keys (live, or settled and kept to answer a replay): only in redis %v, only in the model %v", a.acct.User, extra, missing)
 		}
 
 		if r.values == nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -91,12 +92,22 @@ type Hold struct {
 	id               string
 	key              string
 	dayKey, monthKey string
-	price            price
-	maxOut           int64
+	// month is the first instant (UTC) of the month this hold is charged to.
+	month    time.Time
+	tier     string
+	reserved Nanos
+	price    price
+	maxOut   int64
 }
 
 // MaxOutputTokens is the per-choice output limit the upstream request must carry.
 func (h *Hold) MaxOutputTokens() int64 { return h.maxOut }
+
+// ID is 32 hex characters, unique per hold.
+func (h *Hold) ID() string { return h.id }
+
+// Tier is the tier the hold was admitted under.
+func (h *Hold) Tier() string { return h.tier }
 
 // Admit reserves d's worst case under the account's tier, or returns a *Refusal.
 func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, error) {
@@ -115,6 +126,7 @@ func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, erro
 		id:       hex.EncodeToString(id[:]),
 		dayKey:   acct.key("d:" + now.Format(time.DateOnly)),
 		monthKey: acct.key("m:" + now.Format("2006-01")),
+		month:    time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC),
 		price:    b.policy.prices[d.Model],
 	}
 	h.key = acct.key("h:" + h.id)
@@ -143,7 +155,9 @@ func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, erro
 	code, tierName, retryMS := res[0].(int64), res[1].(string), res[3].(int64)
 	switch code {
 	case 0:
-		h.maxOut = res[2].(int64)
+		// A replay reports what the first attempt reserved, which a tier push since may
+		// no longer match this request's quote.
+		h.tier, h.maxOut, h.reserved = tierName, res[2].(int64), Nanos(res[4].(int64))
 		return h, nil
 	case 1:
 		return nil, &Refusal{RateLimited, tierName, time.Duration(retryMS) * time.Millisecond}
@@ -182,20 +196,59 @@ func Nothing() Charge { return Charge{kind: chargeNothing} }
 // Reserved keeps the whole reservation, for when the real cost is unknown.
 func Reserved() Charge { return Charge{kind: chargeReserved} }
 
-// ErrBoundViolated means the actual cost exceeded the reservation. The excess is charged.
-var ErrBoundViolated = errors.New("budget: actual cost exceeded the reservation")
+// SettleResult is what the budget counters did with a hold. Every Settle ends in one of
+// these four.
+type SettleResult string
+
+const (
+	// Settled means the counters now hold Charged in place of the reservation.
+	Settled SettleResult = "settled"
+	// Overran means settled, but Charged > Reserved. The excess is charged: the price model
+	// under-reserved, which is a bug to log loudly.
+	Overran SettleResult = "overran"
+	// Expired means settle found no hold, so expiry already kept the full reservation and
+	// nothing changed.
+	Expired SettleResult = "expired"
+	// Unconfirmed means every settle attempt failed. Charged assumes the hold expires with
+	// the full reservation; if an attempt actually ran, it is off by Reserved - Cost.
+	Unconfirmed SettleResult = "unconfirmed"
+)
+
+// Receipt is everything a settled hold knows.
+type Receipt struct {
+	HoldID   string
+	Tier     string
+	Month    time.Time
+	Reserved Nanos
+	// Usage is nil when the charge had no usage report (Reserved or Nothing).
+	Usage *Usage
+	// Cost is the price of *Usage. Meaningful only when Usage != nil.
+	Cost    Nanos
+	Charged Nanos
+	Result  SettleResult
+	// Err is the last Redis error, set only when Result is Unconfirmed.
+	Err error
+}
 
 const settleAttempts = 3
 
-// Settle replaces the reservation with c. A hold settles at most once, so a repeat or a
-// settle after the hold expired changes nothing and returns nil.
-func (h *Hold) Settle(ctx context.Context, c Charge) error {
+// Settle replaces the reservation with c and reports what the counters kept. A hold
+// settles at most once. A repeat, including a retry after a lost reply, changes nothing
+// and returns the first settle's Result and Charged, whatever c is. A settle after the
+// hold expired changes nothing and returns Expired. Usage and Cost always describe c.
+func (h *Hold) Settle(ctx context.Context, c Charge) Receipt {
+	rec := Receipt{HoldID: h.id, Tier: h.tier, Month: h.month, Reserved: h.reserved, Charged: h.reserved}
 	actual := Nanos(-1)
 	switch c.kind {
 	case chargeNothing:
 		actual = 0
 	case chargeActual:
-		actual = h.price.cost(c.usage)
+		u := c.usage
+		if cost, ok := h.price.cost(u); ok {
+			rec.Usage, rec.Cost, actual = &u, cost, cost
+		} else {
+			slog.Error("budget: reported usage costs more than 2^53 nano-dollars, so the reservation is kept", "hold", h.id, "usage", u)
+		}
 	}
 	var res []any
 	var err error
@@ -203,8 +256,10 @@ func (h *Hold) Settle(ctx context.Context, c Charge) error {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("budget: settle: %w", err)
 			case <-time.After(time.Duration(attempt) * 700 * time.Millisecond):
+			}
+			if ctx.Err() != nil {
+				break
 			}
 		}
 		res, err = settleScript.Run(ctx, h.b.rdb, []string{h.key, h.dayKey, h.monthKey}, int64(actual)).Slice()
@@ -212,13 +267,18 @@ func (h *Hold) Settle(ctx context.Context, c Charge) error {
 			break
 		}
 	}
-	if err != nil {
-		return fmt.Errorf("budget: settle: %w", err)
+	switch {
+	case err != nil:
+		rec.Result, rec.Err = Unconfirmed, fmt.Errorf("budget: settle: %w", err)
+	case res[0].(int64) == 0:
+		rec.Result = Expired
+	default:
+		rec.Result, rec.Charged = Settled, Nanos(res[1].(int64))
+		if res[2].(int64) == 1 {
+			rec.Result = Overran
+		}
 	}
-	if res[1].(int64) == 1 {
-		return fmt.Errorf("%w: hold %s cost %d nano-dollars", ErrBoundViolated, h.id, actual)
-	}
-	return nil
+	return rec
 }
 
 // TierPush is an app's statement that a user is on Tier as of Version.
