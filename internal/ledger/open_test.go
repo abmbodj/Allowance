@@ -1,0 +1,131 @@
+package ledger
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// proxy forwards TCP to target until it is cut, which then also kills open connections.
+type proxy struct {
+	ln     net.Listener
+	target string
+	mu     sync.Mutex
+	down   bool
+	conns  []net.Conn
+}
+
+func startProxy(t *testing.T, target string) *proxy {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{ln: ln, target: target}
+	t.Cleanup(func() { ln.Close(); p.cut(true) })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			up, err := net.Dial("tcp", target)
+			if p.down || err != nil {
+				c.Close()
+				p.mu.Unlock()
+				continue
+			}
+			p.conns = append(p.conns, c, up)
+			p.mu.Unlock()
+			go func() { io.Copy(up, c); up.Close() }()
+			go func() { io.Copy(c, up); c.Close() }()
+		}
+	}()
+	return p
+}
+
+func (p *proxy) cut(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = down
+	if down {
+		for _, c := range p.conns {
+			c.Close()
+		}
+		p.conns = nil
+	}
+}
+
+func TestWriter_PostgresOutageBuffersThenWrites(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+	u, err := url.Parse(databaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := startProxy(t, u.Host)
+	u.Host = p.ln.Addr().String()
+
+	p.cut(true)
+	reg := prometheus.NewRegistry()
+	w, err := Open(ctx, u.String(), reg)
+	if err != nil {
+		t.Fatalf("Open with Postgres unreachable: %v, want it to start and buffer", err)
+	}
+	var ids []string
+	for range 5 {
+		r := fullRow()
+		ids = append(ids, r.ID)
+		w.Add(r)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if got := metric(t, reg, "allowance_ledger_oldest_unwritten_seconds", ""); got < 1 {
+		t.Fatalf("oldest unwritten %vs during the outage, want over 1s", got)
+	}
+	if got := metric(t, reg, "allowance_ledger_buffered_rows", ""); got != 5 {
+		t.Fatalf("buffered %v during the outage, want 5", got)
+	}
+
+	p.cut(false)
+	count := func() (n int) {
+		pool.QueryRow(ctx, "select count(*) from allowance.requests where replace(id::text, '-', '') = any($1)", ids).Scan(&n)
+		return n
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for count() != 5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of 5 rows written 30s after Postgres came back", count())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := closeWithin(t, w, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got := metric(t, reg, "allowance_ledger_oldest_unwritten_seconds", ""); got != 0 {
+		t.Fatalf("oldest unwritten %vs after recovery, want 0", got)
+	}
+}
+
+func TestOpen_RefusesAMissingTable(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+	if _, err := pool.Exec(ctx, "drop database if exists empty"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "create database empty"); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(databaseURL(t))
+	u.Path = "/empty"
+	_, err := Open(ctx, u.String(), prometheus.NewRegistry())
+	if err == nil || !strings.Contains(err.Error(), "migrations/0001_requests.sql") {
+		t.Fatalf("Open on a database without the table: %v, want an error naming the migration", err)
+	}
+}

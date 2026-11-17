@@ -37,7 +37,9 @@ func (g *Gateway) finish(h *budget.Hold, c budget.Charge, f requestFacts) {
 	defer cancel()
 	rec := h.Settle(ctx, c)
 	logReceipt(f, rec)
-	g.metrics.observeRow(newRow(f, rec))
+	row := newRow(f, rec)
+	g.metrics.observeRow(row)
+	g.ledger.Add(row)
 }
 
 func logReceipt(f requestFacts, rec budget.Receipt) {

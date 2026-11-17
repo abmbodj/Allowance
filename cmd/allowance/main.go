@@ -21,6 +21,7 @@ import (
 
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/ledger"
 )
 
 func main() {
@@ -30,6 +31,11 @@ func main() {
 		os.Exit(1)
 	}
 	redisURL, policyPath, err := loadBudgetEnv(os.Getenv)
+	if err != nil {
+		slog.Error("invalid config", "err", err)
+		os.Exit(1)
+	}
+	dbURL, err := loadLedgerEnv(os.Getenv, redisURL != "")
 	if err != nil {
 		slog.Error("invalid config", "err", err)
 		os.Exit(1)
@@ -49,6 +55,18 @@ func main() {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	cfg.Metrics = reg
+	switch {
+	case dbURL != "":
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cfg.Ledger, err = ledger.Open(ctx, dbURL, reg)
+		cancel()
+		if err != nil {
+			slog.Error("ledger setup failed", "err", err)
+			os.Exit(1)
+		}
+	case redisURL != "":
+		slog.Warn("LEDGER DISABLED: DATABASE_URL is unset, so request costs are not recorded in Postgres")
+	}
 	metricsAddr := cmp.Or(os.Getenv("METRICS_ADDR"), ":9464")
 	if metricsAddr != "off" {
 		// A separate listener keeps metrics off the public port.
@@ -77,9 +95,14 @@ func main() {
 		<-ctx.Done()
 		slog.Info("shutting down")
 		drain(srv, gw.Wait, serverDrainTimeout, settleDrainTimeout)
+		ledgerCtx, cancel := context.WithTimeout(context.Background(), ledgerCloseTimeout)
+		defer cancel()
+		if err := cfg.Ledger.Close(ledgerCtx); err != nil {
+			slog.Error("ledger rows lost at shutdown", "err", err)
+		}
 	}()
 
-	slog.Info("gateway listening", "addr", addr, "metrics", metricsAddr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
+	slog.Info("gateway listening", "addr", addr, "metrics", metricsAddr, "ledger", cfg.Ledger != nil, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
@@ -88,11 +111,12 @@ func main() {
 	<-drained
 }
 
-// The drain budgets plus any later close step must fit in the stop grace period the
-// deployment grants, or the process is killed mid-drain.
+// The three shutdown budgets sum to 55 seconds. The deployment's stop grace period must
+// cover them, or the process is killed mid-drain.
 const (
 	serverDrainTimeout = 30 * time.Second
 	settleDrainTimeout = 15 * time.Second
+	ledgerCloseTimeout = 10 * time.Second
 )
 
 // drain stops srv, then waits for every admitted request to settle. The order is the
@@ -160,6 +184,15 @@ func loadBudgetEnv(getenv func(string) string) (string, string, error) {
 		return "", "", errors.New("REDIS_URL and ALLOWANCE_POLICY must be set together, or both left unset to run without budgets")
 	}
 	return redisURL, policyPath, nil
+}
+
+// loadLedgerEnv returns DATABASE_URL, which needs budgets: the ledger records budget charges.
+func loadLedgerEnv(getenv func(string) string, budgets bool) (string, error) {
+	dbURL := getenv("DATABASE_URL")
+	if dbURL != "" && !budgets {
+		return "", errors.New("DATABASE_URL requires budgets: the ledger records budget charges. Set REDIS_URL and ALLOWANCE_POLICY, or unset DATABASE_URL")
+	}
+	return dbURL, nil
 }
 
 // openBudget loads the policy and connects to Redis, failing on anything that would let a
