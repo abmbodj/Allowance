@@ -15,7 +15,6 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/abmbodj/allowance/internal/budget"
@@ -52,10 +51,10 @@ type appKey struct {
 }
 
 // Gateway is the HTTP handler. Settles run detached from the request, so shutdown calls
-// Wait after the server drains to let every settle finish.
+// Wait after the server drains to let every admitted request finish its settle.
 type Gateway struct {
 	mux             *http.ServeMux
-	settles         sync.WaitGroup
+	pending         pending
 	completionsURL  string
 	upstreamKey     string
 	appKeys         []appKey
@@ -96,20 +95,10 @@ func New(cfg Config) *Gateway {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.ServeHTTP(w, r) }
 
-// Wait blocks until every started settle has finished, or ctx ends.
-func (g *Gateway) Wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		g.settles.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
+// Wait blocks until every request that was admitted has settled, including those still
+// streaming after http.Server.Shutdown gave up, or until ctx ends. The error then says how
+// many have not: each of their holds expires charged in full.
+func (g *Gateway) Wait(ctx context.Context) error { return g.pending.wait(ctx) }
 
 // newTransport has no overall deadline because streamed completions can run for minutes.
 func newTransport() *http.Transport {
@@ -202,6 +191,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeBudgetError(w, r, err, who)
 			return
 		}
+		g.pending.add()
 		body, meter = chat.Rewrite(hold.MaxOutputTokens()), chat.Meter()
 	}
 
@@ -211,7 +201,10 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if hold != nil {
 		charge, label := settlement(status, out, meter)
 		attrs = append(attrs, "model", chat.Model, "charge", label)
-		g.settles.Go(func() { settle(hold, charge, who) })
+		go func() {
+			defer g.pending.done()
+			settle(hold, charge, who)
+		}()
 	}
 	if err != nil {
 		level, attrs = slog.LevelWarn, append(attrs, "err", err)

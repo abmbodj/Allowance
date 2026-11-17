@@ -405,6 +405,41 @@ func TestBudget_ShutdownMidStreamWaitsForSettle(t *testing.T) {
 	}
 }
 
+func TestBudget_WaitCoversStreamsCutOffByAShutdownTimeout(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	up := newUsageUpstream()
+	up.release = make(chan struct{})
+	gw := gateway.New(budgetConfig(t, up, rdb))
+	srv := serve(t, gw)
+	user := newUser(t)
+
+	resp := post(t, t.Context(), srv, `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}`, user)
+	body := bufio.NewReader(resp.Body)
+	if _, err := body.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := srv.Config.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown returned %v, want it to time out on the open stream", err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelWait()
+	err := gw.Wait(waitCtx)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "1 budgeted requests") {
+		t.Fatalf("wait returned %v while a stream was open, want a timeout naming the 1 unsettled request", err)
+	}
+
+	close(up.release)
+	io.ReadAll(body)
+	if err := gw.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := dayCounter(t, rdb, "riven", user); got != usageCost {
+		t.Fatalf("day counter right after Wait = %d, want the settled cost %d", got, usageCost)
+	}
+}
+
 // slowRedis delays every script, so a settle is still running when the server finishes.
 type slowRedis struct{ *redis.Client }
 

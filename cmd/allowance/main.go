@@ -58,17 +58,7 @@ func main() {
 		defer close(drained)
 		<-ctx.Done()
 		slog.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			slog.Warn("shutdown cut off in-flight requests", "err", err)
-		}
-		// Every finished request has started its settle; let each one reach Redis.
-		settleCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := gw.Wait(settleCtx); err != nil {
-			slog.Warn("shutdown cut off budget settles; their holds expire charged in full", "err", err)
-		}
+		drain(srv, gw.Wait, serverDrainTimeout, settleDrainTimeout)
 	}()
 
 	slog.Info("gateway listening", "addr", addr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
@@ -78,6 +68,30 @@ func main() {
 	}
 	// ListenAndServe returns as soon as Shutdown starts; wait for in-flight streams to drain.
 	<-drained
+}
+
+// The drain budgets plus any later close step must fit in the stop grace period the
+// deployment grants, or the process is killed mid-drain.
+const (
+	serverDrainTimeout = 30 * time.Second
+	settleDrainTimeout = 15 * time.Second
+)
+
+// drain stops srv, then waits for every admitted request to settle. The order is the
+// point: Wait covers only requests the server has let finish or that are already admitted,
+// so it must run after Shutdown has stopped new ones. A Shutdown that times out leaves
+// streams running, and Wait then reports how many holds will expire charged in full.
+func drain(srv *http.Server, wait func(context.Context) error, serverTimeout, settleTimeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), serverTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		slog.Warn("shutdown cut off in-flight requests", "err", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), settleTimeout)
+	defer cancel()
+	if err := wait(ctx); err != nil {
+		slog.Error("shutdown left budget holds unsettled; they expire charged in full", "err", err)
+	}
 }
 
 func loadConfig(getenv func(string) string) (string, gateway.Config, error) {

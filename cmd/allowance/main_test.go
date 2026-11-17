@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"maps"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestLoadBudgetEnv(t *testing.T) {
@@ -86,5 +92,63 @@ func TestLoadConfigBaseURL(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("OPENAI_BASE_URL=%q: err = %v, want accepted = %v", tc.url, err, tc.ok)
 		}
+	}
+}
+
+// drainRun serves a handler that blocks until released, starts a request to it, then runs
+// drain with the given server timeout. It reports whether the handler had finished when
+// wait ran.
+func drainRun(t *testing.T, serverTimeout time.Duration, release func(chan struct{}), wait func(context.Context) error) bool {
+	t.Helper()
+	var finished atomic.Bool
+	entered, hold := make(chan struct{}), make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-hold
+		finished.Store(true)
+	})}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln)
+	go http.Get("http://" + ln.Addr().String())
+	<-entered
+
+	var sawDone atomic.Bool
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		drain(srv, func(ctx context.Context) error {
+			sawDone.Store(finished.Load())
+			return wait(ctx)
+		}, serverTimeout, time.Second)
+	}()
+	release(hold)
+	<-drained
+	return sawDone.Load()
+}
+
+func TestDrainWaitsForSettlesOnlyAfterTheServerDrained(t *testing.T) {
+	var waited atomic.Bool
+	sawDone := drainRun(t, 5*time.Second, func(hold chan struct{}) {
+		time.Sleep(100 * time.Millisecond)
+		close(hold)
+	}, func(context.Context) error { waited.Store(true); return nil })
+	if !waited.Load() || !sawDone {
+		t.Fatalf("wait ran = %t, handler finished before it = %t, want Shutdown to drain the handler first", waited.Load(), sawDone)
+	}
+}
+
+func TestDrainStillWaitsWhenShutdownTimesOut(t *testing.T) {
+	var waited atomic.Bool
+	sawDone := drainRun(t, 50*time.Millisecond, func(hold chan struct{}) {
+		time.AfterFunc(300*time.Millisecond, func() { close(hold) })
+	}, func(ctx context.Context) error {
+		waited.Store(true)
+		return errors.New("1 budgeted requests have not settled")
+	})
+	if !waited.Load() || sawDone {
+		t.Fatalf("wait ran = %t, handler finished before it = %t, want wait to run with the handler still open", waited.Load(), sawDone)
 	}
 }
