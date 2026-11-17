@@ -249,7 +249,7 @@ func TestBudget_NonStreamSettlesToActualUsage(t *testing.T) {
 	waitCounter(t, rdb, user, usageCost)
 }
 
-func TestBudget_RefusalAtCap(t *testing.T) {
+func TestBudget_RefusalAtCapThenTierPush(t *testing.T) {
 	rdb := newRedis(t, redisURL(t))
 	up := newUsageUpstream()
 	gw := budgetGateway(t, up, rdb)
@@ -275,6 +275,67 @@ func TestBudget_RefusalAtCap(t *testing.T) {
 	}
 	if n := up.calls.Load(); n != 1 {
 		t.Fatalf("upstream called %d times, want only the admitted request", n)
+	}
+
+	tierState := pushTier(t, gw, appKey, user["X-End-User-ID"], `{"tier":"supporter","version":1763380000000}`, http.StatusOK)
+	if tierState != `{"applied":true,"tier":"supporter","version":1763380000000}` {
+		t.Fatalf("tier push replied %s", tierState)
+	}
+	resp = post(t, t.Context(), gw, body, user)
+	io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || up.calls.Load() != 2 {
+		t.Fatalf("after the upgrade: status %d, upstream calls %d", resp.StatusCode, up.calls.Load())
+	}
+	if replay := pushTier(t, gw, appKey, user["X-End-User-ID"], `{"tier":"free","version":1763380000000}`, http.StatusOK); replay != `{"applied":false,"tier":"supporter","version":1763380000000}` {
+		t.Fatalf("replayed push replied %s", replay)
+	}
+}
+
+func pushTier(t *testing.T, gw *httptest.Server, key, id, body string, status int) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, gw.URL+"/v1/end-users/"+id+"/tier", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != status {
+		t.Fatalf("PUT tier %s: status %d, want %d: %s", body, resp.StatusCode, status, got)
+	}
+	return strings.TrimSpace(string(got))
+}
+
+func TestBudget_TierPushRejects(t *testing.T) {
+	gw := budgetGateway(t, http.NotFoundHandler(), newRedis(t, redisURL(t)))
+	for _, tc := range []struct {
+		name, key, id, body string
+		status              int
+		code                string
+	}{
+		{"no app key", "", "u1", `{"tier":"free","version":1}`, http.StatusUnauthorized, "missing_api_key"},
+		{"bad end user", appKey, "a:b", `{"tier":"free","version":1}`, http.StatusBadRequest, "invalid_end_user_id"},
+		{"bad JSON", appKey, "u1", `{"tier":`, http.StatusBadRequest, "invalid_body"},
+		{"missing version", appKey, "u1", `{"tier":"free"}`, http.StatusBadRequest, "invalid_body"},
+		{"fractional version", appKey, "u1", `{"tier":"free","version":1.5}`, http.StatusBadRequest, "invalid_body"},
+		{"unknown field", appKey, "u1", `{"tier":"free","version":1,"x":1}`, http.StatusBadRequest, "invalid_body"},
+		{"unknown tier", appKey, "u1", `{"tier":"gold","version":1}`, http.StatusBadRequest, "unknown_tier"},
+		{"zero version", appKey, "u1", `{"tier":"free","version":0}`, http.StatusBadRequest, "invalid_version"},
+		{"app without a policy", ghostKey, "u1", `{"tier":"free","version":1}`, http.StatusInternalServerError, "budget_misconfigured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pushTier(t, gw, tc.key, tc.id, tc.body, tc.status)
+			var e openAIError
+			if json.Unmarshal([]byte(got), &e) != nil || e.Error.Code != tc.code {
+				t.Fatalf("body %s, want code %s", got, tc.code)
+			}
+		})
 	}
 }
 
@@ -412,5 +473,9 @@ func TestBudget_RedisDownFailsClosed(t *testing.T) {
 	}
 	if code := decodeError(t, resp).Error.Code; code != "budget_unavailable" || calls.Load() != 0 {
 		t.Fatalf("code = %q, upstream calls = %d", code, calls.Load())
+	}
+	got := pushTier(t, gw, appKey, user["X-End-User-ID"], `{"tier":"free","version":1}`, http.StatusServiceUnavailable)
+	if !strings.Contains(got, "budget_unavailable") {
+		t.Fatalf("tier push replied %s", got)
 	}
 }
