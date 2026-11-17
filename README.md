@@ -12,6 +12,8 @@ Allowance is an LLM gateway that caps each end user's spend by subscription tier
 | `GATEWAY_ADDR` | Listen address, default `:8080`. |
 | `REDIS_URL` | Redis for budgets, such as `redis://localhost:6379/0`. |
 | `ALLOWANCE_POLICY` | Path to the policy YAML. See [config/policy.example.yaml](config/policy.example.yaml). |
+| `DATABASE_URL` | Postgres for the ledger of every admitted request. Requires budgets. Apply `internal/ledger/migrations/` by hand first. |
+| `METRICS_ADDR` | Prometheus listener, default `:9464`. `off` disables it. |
 
 `REDIS_URL` and `ALLOWANCE_POLICY` go together. With neither set, the gateway forwards requests with no spend limit and logs a warning at startup. With both set, it refuses to start when the policy is invalid, when an app in `GATEWAY_APP_KEYS` has no policy, when Redis is unreachable, or when Redis's `maxmemory-policy` is not `noeviction`. If Redis disables `CONFIG`, the gateway can't check that setting and warns instead.
 
@@ -38,4 +40,16 @@ curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer riven-key' 
   -d '{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-Test with `go test -race ./...`. The budget and gateway tests start Redis with testcontainers, so they need Docker.
+Test with `go test -race ./...`. The budget, gateway and ledger tests start Redis and Postgres with testcontainers, so they need Docker.
+
+## Local stack with the ledger and Grafana
+
+```sh
+docker compose -f deploy/compose.yaml up -d --build
+go run ./cmd/loadgen        # prints per-tier agreement of ledger, Prometheus and its own tally
+open http://localhost:3000/d/allowance   # admin / admin
+```
+
+On SIGTERM the gateway drains requests (up to 30s), waits for their settles (15s) and flushes the ledger (10s), 55s in all. Give the process a stop grace period of at least 60s wherever you run it: `deploy/compose.yaml` sets `stop_grace_period: 60s`, and Kubernetes needs `terminationGracePeriodSeconds: 60`. The 10s Docker and 30s Kubernetes defaults kill it mid-drain, and the holds still open expire charged in full.
+
+The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).

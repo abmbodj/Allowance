@@ -1,0 +1,29 @@
+# Local compose policy. The free tier's small daily cap makes loadgen hit day-cap refusals.
+models:
+  gpt-5.4-mini:
+    input: "0.75"
+    cached_input: "0.075"
+    output: "4.50"
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+
+apps:
+  riven:
+    default_tier: free
+    tiers: &tiers
+      free:
+        rate: {requests: 120, per: 1m, burst: 20}
+        daily_cap: "0.002"
+        monthly_cap: "1"
+        completion_tokens: {default: 64, max: 64}
+        models: [gpt-5.4-mini]
+      supporter:
+        rate: {requests: 600, per: 1m, burst: 50}
+        daily_cap: "1"
+        monthly_cap: "20"
+        completion_tokens: {default: 64, max: 64}
+        models: [gpt-5.4-mini]
+  locy:
+    default_tier: free
+    tiers: *tiers

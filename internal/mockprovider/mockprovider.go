@@ -116,6 +116,8 @@ func chatCompletions(cfg Config, w http.ResponseWriter, r *http.Request) {
 	u := usage{PromptTokens: promptTokens, CompletionTokens: n, TotalTokens: promptTokens + n}
 	id := fmt.Sprintf("chatcmpl-mock-%d", nextID.Add(1))
 	created := time.Now().Unix()
+	// Sent before any body, so a client that disconnects mid-stream still learns the usage.
+	w.Header().Set("X-Mock-Usage", fmt.Sprintf("%d,%d", u.PromptTokens, u.CompletionTokens))
 
 	if !sleep(r, cfg.TTFB) {
 		return

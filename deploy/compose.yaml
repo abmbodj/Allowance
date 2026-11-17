@@ -1,0 +1,77 @@
+# Local M4 stack: the gateway in front of the mock provider, with budgets, the ledger,
+# Prometheus and Grafana. Every credential here is a local default.
+name: allowance
+
+services:
+  gateway:
+    build: ..
+    image: allowance:local
+    # Shutdown drains in-flight requests (30s), waits for their settles (15s), then flushes
+    # the ledger (10s). Docker's default 10s would SIGKILL mid-drain, so grant all 55s plus a margin.
+    stop_grace_period: 60s
+    environment:
+      OPENAI_BASE_URL: http://mockprovider:9090
+      OPENAI_API_KEY: sk-mock
+      GATEWAY_APP_KEYS: riven:riven-local-key,locy:locy-local-key
+      REDIS_URL: redis://redis:6379
+      ALLOWANCE_POLICY: /etc/allowance/policy.yaml
+      DATABASE_URL: postgres://allowance:allowance@postgres:5432/allowance?sslmode=disable
+      METRICS_ADDR: :9464
+    volumes:
+      - ./policy.yaml:/etc/allowance/policy.yaml:ro
+    ports:
+      - 127.0.0.1:8080:8080
+      - 127.0.0.1:9464:9464
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+      mockprovider: {condition: service_started}
+
+  mockprovider:
+    build: ..
+    image: allowance:local
+    entrypoint: ["/usr/local/bin/mockprovider"]
+    environment:
+      MOCK_CHUNKS: "64"
+      MOCK_DELAY: 80ms
+      MOCK_CHUNK_DELAY: 3ms
+
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: allowance
+      POSTGRES_PASSWORD: allowance
+      POSTGRES_DB: allowance
+    volumes:
+      - ../internal/ledger/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - 127.0.0.1:55432:5432
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "allowance", "-d", "allowance"]
+      interval: 2s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - 127.0.0.1:9091:9090
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - 127.0.0.1:3000:3000
+    depends_on: [prometheus, postgres]
