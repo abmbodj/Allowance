@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -82,9 +83,13 @@ func newTransport() *http.Transport {
 	return t
 }
 
+// endUserIDPattern excludes ':' because end user IDs become colon-separated Redis keys.
+var endUserIDPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,128}$`)
+
 func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || token == "" {
+	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	token = strings.TrimLeft(token, " ")
+	if !strings.EqualFold(scheme, "Bearer") || token == "" {
 		return Caller{}, errMissingKey
 	}
 	// Hashing equalizes lengths so the comparison leaks nothing about key length.
@@ -101,6 +106,9 @@ func (g *gateway) authenticate(r *http.Request) (Caller, *apiError) {
 	user := r.Header.Get("X-End-User-ID")
 	if user == "" {
 		return Caller{}, errMissingUser
+	}
+	if !endUserIDPattern.MatchString(user) {
+		return Caller{}, errInvalidUser
 	}
 	return Caller{App: app, EndUserID: user}, nil
 }
@@ -233,6 +241,7 @@ var (
 	errMissingKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "missing_api_key", "Missing bearer API key in the Authorization header."}
 	errInvalidKey     = &apiError{http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "Invalid API key."}
 	errMissingUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "missing_end_user_id", "Missing X-End-User-ID header."}
+	errInvalidUser    = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_end_user_id", "X-End-User-ID must be 1 to 128 characters from A-Z, a-z, 0-9, '.', '_', '@' and '-'."}
 	errBodyTooLarge   = &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds 20 MiB."}
 	errBadBody        = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", "Could not read request body."}
 	errRequestTimeout = &apiError{http.StatusRequestTimeout, "invalid_request_error", "request_timeout", "Timed out reading the request body."}

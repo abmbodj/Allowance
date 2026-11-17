@@ -250,33 +250,98 @@ func TestStreamIsIncremental(t *testing.T) {
 	}
 }
 
-func TestAuthErrorsNeverReachUpstream(t *testing.T) {
+// TestAuthentication checks that rejected callers get an OpenAI-shaped error and never reach
+// upstream, while accepted callers do. An empty code means the caller is accepted.
+func TestAuthentication(t *testing.T) {
 	var calls atomic.Int32
 	gw := newGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 	}))
 
 	cases := []struct {
-		name    string
-		headers map[string]string
-		status  int
+		name, auth, user string
+		status           int
+		code             string
 	}{
-		{"missing key", map[string]string{"X-End-User-ID": "u"}, http.StatusUnauthorized},
-		{"wrong key", map[string]string{"Authorization": "Bearer nope", "X-End-User-ID": "u"}, http.StatusUnauthorized},
-		{"not bearer", map[string]string{"Authorization": appKey, "X-End-User-ID": "u"}, http.StatusUnauthorized},
-		{"missing end user", map[string]string{"Authorization": "Bearer " + appKey}, http.StatusBadRequest},
+		{"canonical scheme", "Bearer " + appKey, "u", http.StatusOK, ""},
+		{"lowercase scheme", "bearer " + appKey, "u", http.StatusOK, ""},
+		{"uppercase scheme", "BEARER " + appKey, "u", http.StatusOK, ""},
+		{"missing key", "", "u", http.StatusUnauthorized, "missing_api_key"},
+		{"wrong key", "Bearer nope", "u", http.StatusUnauthorized, "invalid_api_key"},
+		{"not bearer", appKey, "u", http.StatusUnauthorized, "missing_api_key"},
+		{"basic scheme", "Basic " + appKey, "u", http.StatusUnauthorized, "missing_api_key"},
+		{"missing end user", "Bearer " + appKey, "", http.StatusBadRequest, "missing_end_user_id"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := post(t, t.Context(), gw, chatBody, tc.headers)
+			headers := map[string]string{}
+			if tc.auth != "" {
+				headers["Authorization"] = tc.auth
+			}
+			if tc.user != "" {
+				headers["X-End-User-ID"] = tc.user
+			}
+			before := calls.Load()
+			resp := post(t, t.Context(), gw, chatBody, headers)
 			if resp.StatusCode != tc.status {
 				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
 			}
-			decodeError(t, resp)
+			reached := calls.Load() > before
+			if tc.code == "" {
+				if !reached {
+					t.Fatal("accepted caller never reached upstream")
+				}
+				return
+			}
+			if reached {
+				t.Fatal("rejected caller reached upstream")
+			}
+			if got := decodeError(t, resp).Error.Code; got != tc.code {
+				t.Fatalf("code = %q, want %q", got, tc.code)
+			}
 		})
 	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("upstream called %d times", n)
+}
+
+func TestEndUserIDValidation(t *testing.T) {
+	var calls atomic.Int32
+	gw := newGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+	}))
+
+	cases := []struct {
+		id    string
+		valid bool
+	}{
+		{"user-1", true},
+		{"a.b_c@example.com", true},
+		{"0", true},
+		{strings.Repeat("x", 128), true},
+		{strings.Repeat("x", 129), false},
+		{"tenant:42", false},
+		{"two words", false},
+		{"a/b", false},
+		{"caf\u00e9", false},
+		{"user*", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			before := calls.Load()
+			resp := post(t, t.Context(), gw, chatBody, map[string]string{"Authorization": "Bearer " + appKey, "X-End-User-ID": tc.id})
+			reached := calls.Load() > before
+			if tc.valid {
+				if resp.StatusCode != http.StatusOK || !reached {
+					t.Fatalf("status = %d, reached upstream = %v; want accepted", resp.StatusCode, reached)
+				}
+				return
+			}
+			if resp.StatusCode != http.StatusBadRequest || reached {
+				t.Fatalf("status = %d, reached upstream = %v; want 400 before upstream", resp.StatusCode, reached)
+			}
+			if got := decodeError(t, resp).Error.Code; got != "invalid_end_user_id" {
+				t.Fatalf("code = %q, want invalid_end_user_id", got)
+			}
+		})
 	}
 }
 
