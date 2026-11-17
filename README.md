@@ -1,17 +1,41 @@
 # Allowance
 
-Allowance is an LLM gateway that will cap each end user's spend by subscription tier. Today it is an OpenAI-compatible proxy for `POST /v1/chat/completions`. Clients authenticate with an app key and must send `X-End-User-ID`.
+Allowance is an LLM gateway that caps each end user's spend by subscription tier. It is an OpenAI-compatible proxy for `POST /v1/chat/completions`. Clients authenticate with an app key and must send `X-End-User-ID`. Before forwarding, it reserves the request's worst-case cost against the user's rate limit and daily and monthly caps in Redis, and after the reply it settles to the cost the provider reported. The design is in [docs/design/m3-budgets.md](docs/design/m3-budgets.md).
 
-Run the mock provider and point the gateway at it:
+## Configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENAI_BASE_URL` | Upstream origin, default `https://api.openai.com`. |
+| `OPENAI_API_KEY` | Upstream key. Required. |
+| `GATEWAY_APP_KEYS` | `app:key,app:key`. Required. Every app needs an entry in the policy. |
+| `GATEWAY_ADDR` | Listen address, default `:8080`. |
+| `REDIS_URL` | Redis for budgets, such as `redis://localhost:6379/0`. |
+| `ALLOWANCE_POLICY` | Path to the policy YAML. See [config/policy.example.yaml](config/policy.example.yaml). |
+
+`REDIS_URL` and `ALLOWANCE_POLICY` go together. With neither set, the gateway forwards requests with no spend limit and logs a warning at startup. With both set, it refuses to start when the policy is invalid, when an app in `GATEWAY_APP_KEYS` has no policy, when Redis is unreachable, or when Redis's `maxmemory-policy` is not `noeviction`. If Redis disables `CONFIG`, the gateway can't check that setting and warns instead.
+
+Run Redis with AOF `appendfsync everysec`. A crash can lose up to one second of charges.
+
+Apps push tier changes with their app key. `version` must grow per user, for example the billing event time in milliseconds:
 
 ```sh
-MOCK_CHUNKS=10 MOCK_CHUNK_DELAY=200ms go run ./cmd/mockprovider   # :9090; MOCK_DELAY sets time to first byte
-
-OPENAI_BASE_URL=http://localhost:9090 OPENAI_API_KEY=sk-test \
-GATEWAY_APP_KEYS=riven:riven-key,locy:locy-key go run ./cmd/allowance   # :8080, GATEWAY_ADDR to change
-
-curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer riven-key' -H 'X-End-User-ID: u1' \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
+curl -X PUT localhost:8080/v1/end-users/u1/tier -H 'Authorization: Bearer riven-key' \
+  -d '{"tier":"supporter","version":1763380000000}'
+# {"applied":true,"tier":"supporter","version":1763380000000}
 ```
 
-Test with `go test -race ./...`.
+## Running locally
+
+```sh
+docker run -d --name allowance-redis -p 6379:6379 redis:7.4
+MOCK_CHUNKS=10 MOCK_CHUNK_DELAY=200ms go run ./cmd/mockprovider   # :9090; MOCK_DELAY sets time to first byte
+
+OPENAI_BASE_URL=http://localhost:9090 OPENAI_API_KEY=sk-test GATEWAY_APP_KEYS=riven:riven-key \
+REDIS_URL=redis://localhost:6379 ALLOWANCE_POLICY=config/policy.example.yaml go run ./cmd/allowance
+
+curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer riven-key' -H 'X-End-User-ID: u1' \
+  -d '{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+Test with `go test -race ./...`. The budget and gateway tests start Redis with testcontainers, so they need Docker.
