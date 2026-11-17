@@ -43,9 +43,10 @@ func main() {
 		}
 	}
 
+	gw := gateway.New(cfg)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           gateway.New(cfg),
+		Handler:           gw,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -61,6 +62,12 @@ func main() {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			slog.Warn("shutdown cut off in-flight requests", "err", err)
+		}
+		// Every finished request has started its settle; let each one reach Redis.
+		settleCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := gw.Wait(settleCtx); err != nil {
+			slog.Warn("shutdown cut off budget settles; their holds expire charged in full", "err", err)
 		}
 	}()
 
