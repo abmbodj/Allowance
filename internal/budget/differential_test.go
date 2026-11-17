@@ -480,7 +480,15 @@ func (d *differential) admit(a *modelAccount) {
 		d.seen["admitted under default after stored tier left config"]++
 	}
 	if v.name == "short-ttl" {
-		time.Sleep(15 * time.Millisecond)
+		// Wait for Redis to drop the key rather than for a fixed margin over the TTL, which
+		// a loaded machine can overrun.
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if n, err := d.rdb.Exists(d.ctx, h.key).Result(); err == nil && n == 0 {
+				break
+			} else if time.Now().After(deadline) {
+				d.fail("hold %s still exists %s after its 10ms TTL (exists %d, err %v)", mh.id, time.Since(deadline.Add(-5*time.Second)), n, err)
+			}
+		}
 		mh.state = expired
 		d.seen["expired by ttl"]++
 		d.log("hold %s expired by its 10ms TTL", mh.id)
@@ -734,7 +742,23 @@ func (d *differential) check(accounts ...*modelAccount) {
 		slices.Sort(gotHolds)
 		slices.Sort(wantHolds)
 		if !slices.Equal(gotHolds, wantHolds) {
-			d.fail("%s hold keys (live, or settled and kept to answer a replay): redis %v, model %v", a.acct.User, gotHolds, wantHolds)
+			var extra, missing []string
+			for _, k := range gotHolds {
+				if !slices.Contains(wantHolds, k) {
+					for _, h := range a.holds {
+						if h.real != nil && h.real.key == k {
+							k = fmt.Sprintf("%s (model %s, ttl %s)", h.id, h.state, d.rdb.PTTL(d.ctx, k).Val())
+						}
+					}
+					extra = append(extra, k)
+				}
+			}
+			for _, k := range wantHolds {
+				if !slices.Contains(gotHolds, k) {
+					missing = append(missing, k)
+				}
+			}
+			d.fail("%s hold keys (live, or settled and kept to answer a replay): only in redis %v, only in the model %v", a.acct.User, extra, missing)
 		}
 
 		if r.values == nil {
