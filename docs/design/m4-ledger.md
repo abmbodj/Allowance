@@ -62,11 +62,13 @@ open http://localhost:3000/d/allowance   # "Spend per tier" panels
 
 ```go
 status, out, err := g.forward(w, r, body, meter, &t)   // t: requestTimes, filled by forward
-g.metrics.observeRequest(caller.App, hold, status, out, t)
-if hold != nil {
+if hold == nil {
+    g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
+} else {
+    g.metrics.observeRequest(caller.App, hold.Tier(), chat.Model, chat.Stream, status, out, t)
+    charge, label := settlement(status, out, meter)
     facts := requestFacts{caller: caller, model: chat.Model, stream: chat.Stream,
-        status: status, outcome: out, times: t}
-    charge, _ := settlement(status, out, meter)
+        status: status, out: out, charge: label, times: t}
     go func() { defer g.pending.done(); g.finish(hold, charge, facts) }()
 }
 ```
@@ -311,7 +313,8 @@ type requestFacts struct {
     model   string
     stream  bool
     status  int
-    outcome outcome
+    out     outcome
+    charge  string // actual | nothing | reserved; a Receipt can't tell nothing from reserved
     times   requestTimes
 }
 
@@ -334,8 +337,10 @@ type metrics struct {
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics                                   { panic("not implemented") }
-func (m *metrics) observeRequest(app string, h *budget.Hold, status int, out outcome, t requestTimes) { panic("not implemented") }
-func (m *metrics) observeRefusal(app string, ref *budget.Refusal)                     { panic("not implemented") }
+// tier and model are "none" for unbudgeted requests. A Hold doesn't know its model.
+func (m *metrics) observeRequest(app, tier, model string, stream bool, status int, out outcome, t requestTimes) { panic("not implemented") }
+// observeRefusal takes Admit's error, so it also counts budget_unavailable and budget_misconfigured.
+func (m *metrics) observeRefusal(app string, err error)                               { panic("not implemented") }
 // observeRow records money and tokens from the same Row the ledger gets.
 func (m *metrics) observeRow(r ledger.Row)                                            { panic("not implemented") }
 ```
@@ -397,10 +402,10 @@ All on the `METRICS_ADDR` listener (default `:9464`), via a private `prometheus.
 | Name | Type | Labels | Buckets | Recorded where |
 | --- | --- | --- | --- | --- |
 | `allowance_requests_total` | counter | app, tier, model, outcome, code (`2xx`/`4xx`/`5xx`/`none`) | | `observeRequest`, handler after `forward` |
-| `allowance_refusals_total` | counter | app, tier, kind (`rate`,`day`,`month`,`model_not_in_tier`,`exceeds_period`,`budget_unavailable`,`budget_misconfigured`) | | `writeBudgetError` |
+| `allowance_refusals_total` | counter | app, tier, kind (`rate`,`day`,`month`,`model_not_in_tier`,`exceeds_period`,`budget_unavailable`,`budget_misconfigured`) | | `observeRefusal`, after `Admit` fails in `chatCompletions` (`writeBudgetError` also serves tier pushes) |
 | `allowance_request_duration_seconds` | histogram | app, tier, stream | .05 .1 .25 .5 1 2.5 5 10 25 60 120 300 900 | `observeRequest` (`end - start`) |
 | `allowance_upstream_ttfb_seconds` | histogram | model, stream | .05 .1 .25 .5 1 2 4 8 15 30 60 120 | `observeRequest` (`firstByte - upstreamReq`), only when a response arrived |
-| `allowance_gateway_overhead_seconds` | histogram | app, phase (`pre`, `stream`) | .0001 .00025 .0005 .001 .0025 .005 .01 .025 .05 .1 .25 1 | `observeRequest` (`times.overhead()`) |
+| `allowance_gateway_overhead_seconds` | histogram | app, phase (`pre`, `stream`) | .0001 .00025 .0005 .001 .0025 .005 .01 .025 .05 .1 .25 1 | `observeRequest`: `pre` is `upstreamReq - bodyRead`, `stream` is `filter` (budgeted requests only); they sum to `times.overhead()` |
 | `allowance_inflight_requests` | gauge | app | | `chatCompletions` inc on entry, dec on return |
 | `allowance_provider_errors_total` | counter | model, kind (`unavailable`,`truncated`,`429`,`4xx`,`5xx`) | | `observeRequest`; non-2xx upstream status or an upstream outcome |
 | `allowance_tokens_total` | counter | app, tier, model, kind (`input`,`cached_input`,`output`) | | `observeRow`, after settle |

@@ -31,11 +31,17 @@ func settlement(status int, out outcome, m *openai.Meter) (budget.Charge, string
 // settleTimeout covers Settle's three attempts over about two seconds.
 const settleTimeout = 10 * time.Second
 
-func settle(h *budget.Hold, c budget.Charge, who []any) {
+// finish settles the hold and records the outcome. It runs detached from the request.
+func (g *Gateway) finish(h *budget.Hold, c budget.Charge, f requestFacts) {
 	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer cancel()
 	rec := h.Settle(ctx, c)
-	attrs := append(who, "hold", rec.HoldID, "tier", rec.Tier, "reserved", rec.Reserved, "charged", rec.Charged)
+	logReceipt(f, rec)
+	g.metrics.observeRow(newRow(f, rec))
+}
+
+func logReceipt(f requestFacts, rec budget.Receipt) {
+	attrs := []any{"app", f.caller.App, "end_user", f.caller.EndUserID, "hold", rec.HoldID, "tier", rec.Tier, "reserved", rec.Reserved, "charged", rec.Charged}
 	switch rec.Result {
 	case budget.Overran:
 		slog.Error("budget settle overran the reservation; the excess is charged", attrs...)

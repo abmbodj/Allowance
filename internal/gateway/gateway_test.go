@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/abmbodj/allowance/internal/gateway"
 	"github.com/abmbodj/allowance/internal/mockprovider"
 )
@@ -37,6 +39,7 @@ func config(upstreamURL string) gateway.Config {
 		UpstreamBaseURL: upstreamURL,
 		UpstreamKey:     upstreamKey,
 		AppKeys:         map[string]string{appKey: "riven", "locy-app-secret": "locy"},
+		Metrics:         prometheus.NewRegistry(),
 	}
 }
 
