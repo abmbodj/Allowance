@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
+	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
 )
 
@@ -22,6 +25,22 @@ func main() {
 	if err != nil {
 		slog.Error("invalid config", "err", err)
 		os.Exit(1)
+	}
+	redisURL, policyPath, err := loadBudgetEnv(os.Getenv)
+	if err != nil {
+		slog.Error("invalid config", "err", err)
+		os.Exit(1)
+	}
+	if redisURL == "" {
+		slog.Warn("BUDGETS DISABLED: REDIS_URL and ALLOWANCE_POLICY are unset, so requests pass through with no spend limit")
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cfg.Budget, cfg.Policy, err = openBudget(ctx, redisURL, policyPath, cfg.AppKeys)
+		cancel()
+		if err != nil {
+			slog.Error("budget setup failed", "err", err)
+			os.Exit(1)
+		}
 	}
 
 	srv := &http.Server{
@@ -45,7 +64,7 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway listening", "addr", addr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys))
+	slog.Info("gateway listening", "addr", addr, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
@@ -93,4 +112,59 @@ func parseAppKeys(raw string) (map[string]string, error) {
 		keys[key] = app
 	}
 	return keys, nil
+}
+
+// loadBudgetEnv returns REDIS_URL and ALLOWANCE_POLICY, which turn budgets on together.
+func loadBudgetEnv(getenv func(string) string) (string, string, error) {
+	redisURL, policyPath := getenv("REDIS_URL"), getenv("ALLOWANCE_POLICY")
+	if (redisURL == "") != (policyPath == "") {
+		return "", "", errors.New("REDIS_URL and ALLOWANCE_POLICY must be set together, or both left unset to run without budgets")
+	}
+	return redisURL, policyPath, nil
+}
+
+// openBudget loads the policy and connects to Redis, failing on anything that would let a
+// request through unbudgeted or let Redis drop a charge.
+func openBudget(ctx context.Context, redisURL, policyPath string, appKeys map[string]string) (*budget.Budget, *budget.Policy, error) {
+	data, err := os.ReadFile(policyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ALLOWANCE_POLICY: %w", err)
+	}
+	policy, err := budget.ParsePolicy(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ALLOWANCE_POLICY %s: %w", policyPath, err)
+	}
+	for _, app := range appKeys {
+		if !policy.HasApp(app) {
+			return nil, nil, fmt.Errorf("GATEWAY_APP_KEYS names app %q, which has no entry under apps in %s", app, policyPath)
+		}
+	}
+	opt, err := redis.ParseURL(redisURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("REDIS_URL: %w", err)
+	}
+	rdb := redis.NewClient(opt)
+	if err := checkRedis(ctx, rdb); err != nil {
+		rdb.Close()
+		return nil, nil, err
+	}
+	return budget.New(budget.Config{Redis: rdb, Policy: policy}), policy, nil
+}
+
+func checkRedis(ctx context.Context, rdb *redis.Client) error {
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("REDIS_URL: Redis is unreachable: %w", err)
+	}
+	got, err := rdb.ConfigGet(ctx, "maxmemory-policy").Result()
+	var reply redis.Error
+	switch {
+	case errors.As(err, &reply):
+		slog.Warn("could not read Redis maxmemory-policy; it must be noeviction or budgets can be lost", "err", err)
+	case err != nil:
+		return fmt.Errorf("REDIS_URL: %w", err)
+	case got["maxmemory-policy"] != "noeviction":
+		// An evicted counter or hold erases charges, so only noeviction keeps the cap.
+		return fmt.Errorf("redis maxmemory-policy is %q; set it to noeviction", got["maxmemory-policy"])
+	}
+	return nil
 }

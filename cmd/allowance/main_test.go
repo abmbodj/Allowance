@@ -2,8 +2,53 @@ package main
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLoadBudgetEnv(t *testing.T) {
+	for _, tc := range []struct {
+		redis, policy string
+		ok            bool
+	}{
+		{"", "", true},
+		{"redis://localhost:6379", "policy.yaml", true},
+		{"redis://localhost:6379", "", false},
+		{"", "policy.yaml", false},
+	} {
+		env := map[string]string{"REDIS_URL": tc.redis, "ALLOWANCE_POLICY": tc.policy}
+		if _, _, err := loadBudgetEnv(func(k string) string { return env[k] }); (err == nil) != tc.ok {
+			t.Errorf("REDIS_URL=%q ALLOWANCE_POLICY=%q: err = %v, want accepted = %v", tc.redis, tc.policy, err, tc.ok)
+		}
+	}
+}
+
+func TestOpenBudgetFailsFast(t *testing.T) {
+	const example = "../../config/policy.example.yaml"
+	bad := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(bad, []byte("models: {}\napps: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, policy string
+		apps         map[string]string
+		want         string
+	}{
+		{"missing policy file", "nope.yaml", map[string]string{"k": "riven"}, "ALLOWANCE_POLICY"},
+		{"invalid policy", bad, map[string]string{"k": "riven"}, "at least one app"},
+		{"app without a policy", example, map[string]string{"k": "riven", "k2": "locy"}, `"locy"`},
+		{"Redis unreachable", example, map[string]string{"k": "riven"}, "unreachable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := openBudget(t.Context(), "redis://127.0.0.1:1", tc.policy, tc.apps)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one mentioning %s", err, tc.want)
+			}
+		})
+	}
+}
 
 func TestParseAppKeys(t *testing.T) {
 	got, err := parseAppKeys("riven:k1, locy:k:2")
