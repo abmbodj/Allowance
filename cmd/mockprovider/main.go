@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"llm-gateway/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/mockprovider"
 )
 
 func main() {

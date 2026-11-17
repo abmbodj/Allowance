@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/gateway"
-	"llm-gateway/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/mockprovider"
 )
 
 const (

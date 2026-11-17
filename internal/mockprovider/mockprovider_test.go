@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-gateway/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/mockprovider"
 )
 
 func TestMaxCompletionTokensTruncates(t *testing.T) {
