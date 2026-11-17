@@ -3,25 +3,30 @@ package ledger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 type options struct {
-	buffer, batch    int
-	interval         time.Duration
-	statementTimeout time.Duration
+	buffer, batch       int
+	interval            time.Duration
+	minBackoff, backoff time.Duration // backoff is the ceiling
+	statementTimeout    time.Duration
 }
 
 var defaults = options{
 	buffer:           20_000,
 	batch:            500,
 	interval:         time.Second,
+	minBackoff:       500 * time.Millisecond,
+	backoff:          30 * time.Second,
 	statementTimeout: 10 * time.Second,
 }
 
@@ -192,8 +197,8 @@ func (w *Writer) collect() ([]entry, bool) {
 	return batch, true
 }
 
-// flush writes batch in one statement. It returns the rows left unwritten, which is nil
-// unless Close's deadline passed.
+// flush writes batch, retrying transient errors with backoff until it succeeds or Close's
+// deadline passes. It returns the rows left unwritten, which is nil unless stopped.
 func (w *Writer) flush(batch []entry) []entry {
 	if len(batch) == 0 {
 		return nil
@@ -202,24 +207,72 @@ func (w *Writer) flush(batch []entry) []entry {
 	for i, e := range batch {
 		rows[i] = e.Row
 	}
-	ctx, cancel := context.WithTimeout(w.stopped, w.opt.statementTimeout)
-	start := time.Now()
-	written, err := insert(ctx, w.q, rows)
-	cancel()
-	switch {
-	case err == nil:
-		w.flushes.WithLabelValues("ok").Observe(time.Since(start).Seconds())
-		w.rowsTotal.WithLabelValues("written").Add(float64(written))
-		w.rowsTotal.WithLabelValues("duplicate").Add(float64(int64(len(rows)) - written))
-	case w.stopped.Err() != nil:
-		return batch
-	default:
-		w.flushes.WithLabelValues("dropped").Observe(time.Since(start).Seconds())
-		for _, r := range rows {
-			w.drop(r, "rejected", err)
+	backoff := w.opt.minBackoff
+	for {
+		ctx, cancel := context.WithTimeout(w.stopped, w.opt.statementTimeout)
+		start := time.Now()
+		written, err := insert(ctx, w.q, rows)
+		cancel()
+		switch {
+		case err == nil:
+			w.flushes.WithLabelValues("ok").Observe(time.Since(start).Seconds())
+			w.rowsTotal.WithLabelValues("written").Add(float64(written))
+			w.rowsTotal.WithLabelValues("duplicate").Add(float64(int64(len(rows)) - written))
+			return nil
+		case w.stopped.Err() != nil:
+			return batch
+		case transient(err):
+			w.flushes.WithLabelValues("retry").Observe(time.Since(start).Seconds())
+			if isMissingGrant(err) {
+				slog.Error("ledger insert denied: grant usage on schema allowance and insert on allowance.requests to the DATABASE_URL role; rows wait in memory until then", "rows", len(rows), "backoff", backoff, "err", err)
+			} else {
+				slog.Warn("ledger insert failed; retrying", "rows", len(rows), "backoff", backoff, "err", err)
+			}
+			select {
+			case <-time.After(backoff):
+			case <-w.stopped.Done():
+				return batch
+			}
+			backoff = min(backoff*2, w.opt.backoff)
+		case len(batch) == 1:
+			w.flushes.WithLabelValues("dropped").Observe(time.Since(start).Seconds())
+			w.drop(rows[0], "rejected", err)
+			return nil
+		default:
+			// The data, not the network: retry row by row so one bad row can't take the
+			// rest of the batch with it.
+			w.flushes.WithLabelValues("dropped").Observe(time.Since(start).Seconds())
+			var left []entry
+			for _, e := range batch {
+				left = append(left, w.flush([]entry{e})...)
+			}
+			return left
 		}
 	}
-	return nil
+}
+
+// transient errors are worth retrying: anything that isn't the server rejecting the
+// statement, plus the server's connection, transaction, resource and operator classes. A
+// missing grant (SQLSTATE 42501) is also transient: it rejects every row alike, so it is
+// the operator's to fix, and dropping rows one by one would lose all of them.
+func transient(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return true
+	}
+	if isMissingGrant(err) {
+		return true
+	}
+	switch pgErr.Code[:2] {
+	case "08", "40", "53", "57":
+		return true
+	}
+	return false
+}
+
+func isMissingGrant(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
 }
 
 func (w *Writer) drop(r Row, reason string, err error) {

@@ -23,6 +23,15 @@ Before you set `DATABASE_URL` against a database, apply the schema once, by hand
 psql "$DATABASE_URL_DIRECT" -v ON_ERROR_STOP=1 -f internal/ledger/migrations/0001_requests.sql
 ```
 
+The migration creates no grants, because roles are cluster-level and the migration can't know the name of yours. Create the writer role yourself and grant it what the gateway uses:
+
+```sql
+grant usage on schema allowance to allowance_writer;
+grant insert on allowance.requests to allowance_writer;
+```
+
+Without them every insert fails with SQLSTATE 42501 (insufficient privilege). The gateway treats that as retryable, not as a bad row: it logs an ERROR naming the grants on every retry, keeps the rows in memory, and writes them once the grant exists.
+
 Every file under `internal/ledger/migrations/` is idempotent (`create ... if not exists`), numbered, and applied in order. If the table is missing, the gateway refuses to start and names the file. If Postgres is merely unreachable at startup, the gateway starts anyway and buffers.
 
 "What did user X of app Y cost us this month, per model?"
@@ -225,10 +234,11 @@ func (w *Writer) Close(ctx context.Context) error { panic("not implemented") }
 // run is the single flusher goroutine. One writer, so no batch races another.
 func (w *Writer) run() {
     // TODO: batch := up to 500 rows; flush when full or 1s after the batch's first row.
-    // TODO: on transient error (net error, SQLSTATE class 08, 40, 53, 57, ctx timeout):
+    // TODO: on transient error (net error, SQLSTATE class 08, 40, 53, 57, ctx timeout, or
+    //       42501 insufficient privilege, which gets an ERROR log naming the grants):
     //       keep the batch, back off 0.5s doubling to 30s, retry. Rows keep queueing
     //       behind it in w.rows; the channel is the backpressure.
-    // TODO: on any other error (class 22/23/42, the data and not the network): retry the
+    // TODO: on any other error (class 22/23/42 except 42501, the data and not the network): retry the
     //       batch row by row so one poison row can't take 499 good rows with it. Log each
     //       rejected row in full as dropped, write the rest.
     // TODO: each attempt has a 10s statement context.
@@ -420,6 +430,7 @@ Dollars in Prometheus are float and approximate; exact money lives only in Postg
 | Postgres down < buffer time | none; rows wait in memory | `oldest_unwritten_seconds` climbs, `flush_seconds{result="retry"}` |
 | Postgres down long enough to fill 20,000 rows | newest rows past the cap | `rows_total{result="dropped"}`, and each row in full in an ERROR log line (replayable) |
 | Graceful shutdown with Postgres down | rows unwritten at Close's 10s deadline | same ERROR lines and counter |
+| The writer role lacks its grants (SQLSTATE 42501) | none; rows wait in memory until the grant exists, then the buffer rules above apply | ERROR `ledger insert denied` on every retry, `flush_seconds{result="retry"}`, `oldest_unwritten_seconds` |
 | A non-transient insert error (a bug) | only the rows Postgres rejects, after a row-by-row retry | same ERROR lines and counter |
 | A stream still running at Wait's deadline (it outlived Shutdown's 30s and Wait's 15s) | its row, and its hold is charged in full when it expires | ERROR `shutdown left budget holds unsettled`, with the count |
 | Process crash / OOM / SIGKILL | buffered rows (normally under 1s of traffic) plus settles in flight | not by the gateway. By reconciliation only: the provider invoice, or Redis month counters versus `sum(charged_nanos)` per user |
