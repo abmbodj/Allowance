@@ -50,4 +50,6 @@ go run ./cmd/loadgen        # prints per-tier agreement of ledger, Prometheus an
 open http://localhost:3000/d/allowance   # admin / admin
 ```
 
+On SIGTERM the gateway drains requests (up to 30s), waits for their settles (15s) and flushes the ledger (10s), 55s in all. Give the process a stop grace period of at least 60s wherever you run it: `deploy/compose.yaml` sets `stop_grace_period: 60s`, and Kubernetes needs `terminationGracePeriodSeconds: 60`. The 10s Docker and 30s Kubernetes defaults kill it mid-drain, and the holds still open expire charged in full.
+
 The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).

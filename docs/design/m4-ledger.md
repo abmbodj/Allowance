@@ -99,7 +99,10 @@ if dbURL != "" {
 cfg.Metrics = reg
 gw := gateway.New(cfg)
 // ... serve gw on GATEWAY_ADDR, promhttp on METRICS_ADDR ...
-// On SIGTERM, in this order:
+// On SIGTERM, in this order. The three budgets sum to 55s, so the platform's stop grace
+// period must be at least that: deploy/compose.yaml sets 60s, and Kubernetes needs
+// terminationGracePeriodSeconds: 60. Docker's 10s and Kubernetes' 30s defaults kill the process
+// before Wait or Close run.
 srv.Shutdown(ctx30s)     // in-flight requests finish, unless a stream outlasts the 30s
 gw.Wait(ctx15s)          // every admitted request has settled and handed its row to the ledger
 cfg.Ledger.Close(ctx10s) // flush; rows still unwritten at the deadline are logged as dropped

@@ -6,6 +6,9 @@ services:
   gateway:
     build: ..
     image: allowance:local
+    # Shutdown drains in-flight requests (30s), waits for their settles (15s), then flushes
+    # the ledger (10s). Docker's default 10s would SIGKILL mid-drain, so grant all 55s plus a margin.
+    stop_grace_period: 60s
     environment:
       OPENAI_BASE_URL: http://mockprovider:9090
       OPENAI_API_KEY: sk-mock
