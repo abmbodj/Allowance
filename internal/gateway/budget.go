@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -85,4 +87,44 @@ func writeBudgetError(w http.ResponseWriter, r *http.Request, err error, who []a
 
 func setRetryAfter(w http.ResponseWriter, d time.Duration) {
 	w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(d.Seconds())), 10))
+}
+
+func (g *gateway) putTier(w http.ResponseWriter, r *http.Request) {
+	app, apiErr := g.authenticateApp(r)
+	if apiErr != nil {
+		apiErr.write(w)
+		return
+	}
+	user := r.PathValue("id")
+	if !endUserIDPattern.MatchString(user) {
+		errInvalidUser.write(w)
+		return
+	}
+	var push struct {
+		Tier    *string `json:"tier"`
+		Version *int64  `json:"version"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&push); err != nil || push.Tier == nil || push.Version == nil || dec.Decode(new(any)) != io.EOF {
+		(&apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", `The body must be {"tier": string, "version": integer}.`}).write(w)
+		return
+	}
+	acct := budget.Account{App: app, User: user}
+	who := []any{"app", app, "end_user", user}
+	state, err := g.budget.SetTier(r.Context(), acct, budget.TierPush{Tier: *push.Tier, Version: *push.Version})
+	switch {
+	case errors.Is(err, budget.ErrUnknownTier):
+		(&apiError{http.StatusBadRequest, "invalid_request_error", "unknown_tier", fmt.Sprintf("App %q has no tier %q.", app, *push.Tier)}).write(w)
+		return
+	case errors.Is(err, budget.ErrInvalidVersion):
+		(&apiError{http.StatusBadRequest, "invalid_request_error", "invalid_version", "The version must be an integer from 1 to 2^53."}).write(w)
+		return
+	case err != nil:
+		writeBudgetError(w, r, err, who)
+		return
+	}
+	slog.InfoContext(r.Context(), "tier push", append(who, "tier", state.Tier, "version", state.Version, "applied", state.Applied)...)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"tier": state.Tier, "version": state.Version, "applied": state.Applied})
 }

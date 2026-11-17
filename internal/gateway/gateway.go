@@ -80,6 +80,9 @@ func New(cfg Config) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
+	if g.budget != nil {
+		mux.HandleFunc("PUT /v1/end-users/{id}/tier", g.putTier)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
