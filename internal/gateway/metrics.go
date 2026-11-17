@@ -158,6 +158,9 @@ func newRow(f requestFacts, r budget.Receipt) ledger.Row {
 	}
 	if r.Usage != nil {
 		row.CostNanos = &r.Cost
+	} else if f.charge == "actual" {
+		// Settle keeps the reservation for usage whose cost overflows, so the row has none.
+		row.Charge = "reserved"
 	}
 	if !f.times.firstByte.IsZero() {
 		ttfb := f.times.firstByte.Sub(f.times.upstreamReq)
