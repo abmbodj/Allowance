@@ -36,6 +36,9 @@ func TestMaxCompletionTokensTruncates(t *testing.T) {
 	if got.Usage.CompletionTokens != 2 || got.Choices[0].FinishReason != "length" || got.Choices[0].Message.Content != "tok0 tok1 " {
 		t.Fatalf("got %+v", got)
 	}
+	if h := resp.Header.Get("X-Mock-Usage"); h != "9,2" {
+		t.Fatalf("X-Mock-Usage %q, want the body's usage 9,2", h)
+	}
 }
 
 func TestNegativeTokenLimitRejected(t *testing.T) {

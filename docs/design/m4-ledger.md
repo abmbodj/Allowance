@@ -54,7 +54,7 @@ Local proof:
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --build
-go run ./cmd/loadgen -gateway http://localhost:8080 -db postgres://... -prom http://localhost:9091
+go run ./cmd/loadgen -gateway http://localhost:8080 -db postgres://... -metrics http://localhost:9464/metrics
 open http://localhost:3000/d/allowance   # "Spend per tier" panels
 ```
 
@@ -454,6 +454,6 @@ Each PR passes CI on its own and ends in a check.
 5b. **ledger: retry and poison isolation** (~130). Retry classes with backoff, row-by-row poison isolation. Check: fake-querier tests for retry and poison rows.
 6. **gateway: metrics** (~380). `metrics.go`, `requestTimes` in `forward`, `newRow`, `observeRequest/observeRow/observeRefusal`, `METRICS_ADDR` listener. Check: registry scraped with `testutil` after mock-provider requests, including overhead that excludes a 200ms mock TTFB, and a test that fails on any `end_user` label.
 7. **wiring: DATABASE_URL** (~300). `ledger.Open` with its testcontainers outage and missing-table tests (moved here from PR 5 to keep PRs near 400 lines), called from main, the config matrix, `finish` calls `ledger.Add`. Check: the outage test, and an end-to-end test with Redis and Postgres containers: N requests, then `sum(cost_nanos)` equals the cost from the mock's usage.
-8. **deploy: compose, Grafana, loadgen** (~350 hand-written plus dashboard JSON). `deploy/compose.yaml` (gateway, mockprovider, redis with noeviction, postgres:17 with migrations mounted into `/docker-entrypoint-initdb.d`, prometheus, grafana with provisioned Prometheus and Postgres datasources and `allowance.json`), `cmd/loadgen`. Check: loadgen pushes tiers for 30 users across `free`/`supporter`, runs a mixed stream and non-stream load with some disconnects, waits until `allowance_ledger_oldest_unwritten_seconds == 0`, then asserts per tier: ledger `sum(cost_nanos)` == `allowance_cost_dollars_total` (to 1e-6) == loadgen's own tally from the usage it read. Then a screenshot of the dashboard.
+8. **deploy: compose, Grafana, loadgen** (~350 hand-written plus dashboard JSON). `deploy/compose.yaml` (gateway, mockprovider, redis with noeviction, postgres:17 with migrations mounted into `/docker-entrypoint-initdb.d`, prometheus, grafana with provisioned Prometheus and Postgres datasources and `allowance.json`), `cmd/loadgen`. Check: loadgen pushes tiers for 30 users across `free`/`supporter`, runs a mixed stream and non-stream load with some disconnects, waits until settles match its admitted count and the ledger's buffer gauges read 0, then asserts per tier: ledger `sum(cost_nanos)` == `allowance_cost_dollars_total` (to 1e-6, scraped from the gateway's `/metrics` before and after so Prometheus's scrape lag doesn't matter) == loadgen's own tally from the usage it read. The mock sends its usage in an `X-Mock-Usage` header ahead of the body, so a client that disconnects mid-stream still reads it. Then a screenshot of the dashboard.
 
 Dashboard panels: "Spend per tier this month" (Postgres, the headline, bar), "Spend rate per tier" (Prometheus, `sum by (tier) (rate(allowance_cost_dollars_total[5m]))`), requests by outcome, refusals by kind, p50/p99 gateway overhead, p50/p99 TTFB, provider errors, ledger lag and drops.
