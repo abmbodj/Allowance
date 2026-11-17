@@ -138,9 +138,18 @@ func (g *gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// before replying, and the expired deadline keeps that drain from blocking the reply.
 	rc.SetReadDeadline(time.Time{})
 
-	status, out := g.forward(w, r, body)
-	slog.Info("chat completion", "app", caller.App, "end_user", caller.EndUserID,
-		"status", status, "outcome", out, "duration", time.Since(start))
+	status, out, err := g.forward(w, r, body)
+	level, attrs := slog.LevelInfo, []any{"app", caller.App, "end_user", caller.EndUserID,
+		"status", status, "outcome", out, "duration", time.Since(start)}
+	if err != nil {
+		level, attrs = slog.LevelWarn, append(attrs, "err", err)
+	}
+	slog.Log(r.Context(), level, "chat completion", attrs...)
+	if out == outcomeUpstreamTruncated {
+		// The status line is already sent, so breaking the connection is the only way to
+		// tell the client its response is incomplete.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // outcome is how a forwarded request ended. Budget settling switches on it, so it alone
@@ -149,17 +158,21 @@ type outcome string
 
 const (
 	// outcomeOK means the upstream response, whatever its status, reached the client in full.
-	outcomeOK            outcome = "ok"
-	outcomeClientGone    outcome = "client_gone"
-	outcomeUpstreamError outcome = "upstream_error"
+	outcomeOK         outcome = "ok"
+	outcomeClientGone outcome = "client_gone"
+	// outcomeUpstreamUnavailable means no upstream response arrived, so nothing was billed.
+	outcomeUpstreamUnavailable outcome = "upstream_unavailable"
+	// outcomeUpstreamTruncated means the upstream failed mid-body, after it may have billed tokens.
+	outcomeUpstreamTruncated outcome = "upstream_truncated"
 )
 
-// forward returns the status sent to the client, or 0 if none was sent, and how it ended.
-func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (int, outcome) {
+// forward returns the status sent to the client (0 if none), how the request ended, and
+// the upstream error behind an upstream outcome.
+func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (int, outcome, error) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.completionsURL, bytes.NewReader(body))
 	if err != nil {
 		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamError
+		return errUpstream.status, outcomeUpstreamUnavailable, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+g.upstreamKey)
@@ -170,11 +183,10 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (
 	resp, err := g.client.Do(req)
 	if err != nil {
 		if r.Context().Err() != nil {
-			return 0, outcomeClientGone
+			return 0, outcomeClientGone, nil
 		}
-		slog.Warn("upstream request failed", "err", err)
 		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamError
+		return errUpstream.status, outcomeUpstreamUnavailable, err
 	}
 	defer resp.Body.Close()
 
@@ -187,22 +199,21 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, body []byte) (
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, err := w.Write(buf[:n]); err != nil {
-				return resp.StatusCode, outcomeClientGone
+				return resp.StatusCode, outcomeClientGone, nil
 			}
 			// Without a Flusher the response still completes, only buffered.
 			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-				return resp.StatusCode, outcomeClientGone
+				return resp.StatusCode, outcomeClientGone, nil
 			}
 		}
 		if readErr == io.EOF {
-			return resp.StatusCode, outcomeOK
+			return resp.StatusCode, outcomeOK, nil
 		}
 		if readErr != nil {
 			if r.Context().Err() != nil {
-				return resp.StatusCode, outcomeClientGone
+				return resp.StatusCode, outcomeClientGone, nil
 			}
-			slog.Warn("upstream body read failed", "err", readErr)
-			return resp.StatusCode, outcomeUpstreamError
+			return resp.StatusCode, outcomeUpstreamTruncated, readErr
 		}
 	}
 }

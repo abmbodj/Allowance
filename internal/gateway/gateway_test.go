@@ -89,6 +89,7 @@ func (c logRecords) completion(t *testing.T) (map[string]string, []slog.Record) 
 				continue
 			}
 			attrs := map[string]string{}
+			attrs["level"] = r.Level.String()
 			r.Attrs(func(a slog.Attr) bool {
 				attrs[a.Key] = a.Value.String()
 				return true
@@ -410,7 +411,7 @@ func TestStreamOutcome(t *testing.T) {
 			fmt.Fprint(w, "data: {\"n\":0}\n\ndata: {\"n\":1}\n\n")
 			http.NewResponseController(w).Flush()
 			panic(http.ErrAbortHandler)
-		}), `data: {"n":1}`, "upstream_error"},
+		}), `data: {"n":1}`, "upstream_truncated"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -418,9 +419,11 @@ func TestStreamOutcome(t *testing.T) {
 			gw := newGateway(t, tc.upstream)
 
 			resp := post(t, t.Context(), gw, streamBody, authed)
-			// A truncated stream may or may not end in a read error; its bytes are what matter.
-			got, _ := io.ReadAll(resp.Body)
+			got, readErr := io.ReadAll(resp.Body)
 
+			if truncated := tc.outcome == "upstream_truncated"; (readErr != nil) != truncated {
+				t.Fatalf("client read error = %v, want an error only for a truncated stream", readErr)
+			}
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d", resp.StatusCode)
 			}
@@ -431,16 +434,13 @@ func TestStreamOutcome(t *testing.T) {
 				t.Fatalf("client missed streamed chunks:\n%s", got)
 			}
 
-			attrs, earlier := logs.completion(t)
+			attrs, _ := logs.completion(t)
 			if attrs["outcome"] != tc.outcome || attrs["status"] != "200" {
 				t.Fatalf("logged outcome=%q status=%q, want %q 200", attrs["outcome"], attrs["status"], tc.outcome)
 			}
-			warned := false
-			for _, r := range earlier {
-				warned = warned || r.Level == slog.LevelWarn
-			}
-			if want := tc.outcome == "upstream_error"; warned != want {
-				t.Fatalf("logged a warning = %v, want %v", warned, want)
+			wantLevel := map[string]string{"ok": "INFO", "upstream_truncated": "WARN"}[tc.outcome]
+			if attrs["level"] != wantLevel || attrs["app"] == "" || attrs["end_user"] == "" {
+				t.Fatalf("completion line level=%q app=%q end_user=%q, want %s with request context", attrs["level"], attrs["app"], attrs["end_user"], wantLevel)
 			}
 		})
 	}
@@ -525,6 +525,7 @@ func TestUpstreamErrorsPassThrough(t *testing.T) {
 func TestUpstreamDownIs502(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close()
+	logs := captureLogs(t)
 	gw := newGatewayTo(t, down.URL)
 
 	resp := post(t, t.Context(), gw, chatBody, authed)
@@ -533,6 +534,9 @@ func TestUpstreamDownIs502(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	decodeError(t, resp)
+	if attrs, _ := logs.completion(t); attrs["outcome"] != "upstream_unavailable" || attrs["level"] != "WARN" {
+		t.Fatalf("logged outcome=%q level=%q, want upstream_unavailable WARN", attrs["outcome"], attrs["level"])
+	}
 }
 
 func TestHealthz(t *testing.T) {
