@@ -1,4 +1,5 @@
 # Local compose policy. The free tier's small daily cap makes loadgen hit day-cap refusals.
+# gpt-5.4-mini falls back to Anthropic, then Gemini, each on its own mock container.
 models:
   gpt-5.4-mini:
     input: "0.75"
@@ -7,6 +8,26 @@ models:
     image_token_cap: 10000
     segment_overhead_tokens: 4
     base_overhead_tokens: 3
+  claude-haiku-4-5:
+    provider: anthropic
+    input: "1"
+    cached_input: "0.10"
+    cache_write_input: "1.25"
+    output: "5"
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+  gemini-2.5-flash:
+    provider: gemini
+    input: "0.30"
+    cached_input: "0.03"
+    output: "2.50"
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+
+routes:
+  gpt-5.4-mini: [gpt-5.4-mini, claude-haiku-4-5, gemini-2.5-flash]
 
 apps:
   riven:

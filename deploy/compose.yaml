@@ -1,6 +1,17 @@
-# Local M4 stack: the gateway in front of the mock provider, with budgets, the ledger,
+# Local stack: the gateway in front of three mock providers, with budgets, the ledger,
 # Prometheus and Grafana. Every credential here is a local default.
 name: allowance
+
+# One mock container per provider, so killing one kills one provider. Each serves every
+# wire format; the gateway's endpoints pick which one it speaks.
+x-mock: &mock
+  build: ..
+  image: allowance:local
+  entrypoint: ["/usr/local/bin/mockprovider"]
+  environment:
+    MOCK_CHUNKS: "64"
+    MOCK_DELAY: 80ms
+    MOCK_CHUNK_DELAY: 3ms
 
 services:
   gateway:
@@ -10,8 +21,12 @@ services:
     # the ledger (10s). Docker's default 10s would SIGKILL mid-drain, so grant all 55s plus a margin.
     stop_grace_period: 60s
     environment:
-      OPENAI_BASE_URL: http://mockprovider:9090
+      OPENAI_BASE_URL: http://mock-openai:9090
       OPENAI_API_KEY: sk-mock
+      ANTHROPIC_BASE_URL: http://mock-anthropic:9090
+      ANTHROPIC_API_KEY: sk-ant-mock
+      GEMINI_BASE_URL: http://mock-gemini:9090
+      GEMINI_API_KEY: gemini-mock
       GATEWAY_APP_KEYS: riven:riven-local-key,locy:locy-local-key
       REDIS_URL: redis://redis:6379
       ALLOWANCE_POLICY: /etc/allowance/policy.yaml
@@ -25,16 +40,13 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_started}
-      mockprovider: {condition: service_started}
+      mock-openai: {condition: service_started}
+      mock-anthropic: {condition: service_started}
+      mock-gemini: {condition: service_started}
 
-  mockprovider:
-    build: ..
-    image: allowance:local
-    entrypoint: ["/usr/local/bin/mockprovider"]
-    environment:
-      MOCK_CHUNKS: "64"
-      MOCK_DELAY: 80ms
-      MOCK_CHUNK_DELAY: 3ms
+  mock-openai: *mock
+  mock-anthropic: *mock
+  mock-gemini: *mock
 
   redis:
     image: redis:7.4
