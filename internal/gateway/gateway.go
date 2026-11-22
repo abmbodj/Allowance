@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -22,6 +21,7 @@ import (
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/ledger"
 	"github.com/abmbodj/allowance/internal/openai"
+	"github.com/abmbodj/allowance/internal/provider"
 )
 
 const maxBodyBytes = 20 << 20
@@ -36,9 +36,10 @@ type Caller struct {
 }
 
 type Config struct {
-	// UpstreamBaseURL is an OpenAI-compatible origin such as https://api.openai.com.
-	UpstreamBaseURL string
-	UpstreamKey     string
+	// Providers maps an endpoint name, as the policy's models name it, to its account.
+	// Budgets-off mode forwards to "openai". main checks that every name the policy uses
+	// is here.
+	Providers map[string]provider.Endpoint
 	// AppKeys maps an app's bearer key to the app's name.
 	AppKeys map[string]string
 	// BodyReadTimeout bounds reading the request body. Zero means 30 seconds.
@@ -64,8 +65,8 @@ type Gateway struct {
 	pending         pending
 	metrics         *metrics
 	ledger          *ledger.Writer
-	completionsURL  string
-	upstreamKey     string
+	providers       map[string]provider.Endpoint
+	adapters        map[string]provider.Adapter
 	appKeys         []appKey
 	bodyReadTimeout time.Duration
 	client          *http.Client
@@ -75,8 +76,8 @@ type Gateway struct {
 
 func New(cfg Config) *Gateway {
 	g := &Gateway{
-		completionsURL:  strings.TrimRight(cfg.UpstreamBaseURL, "/") + "/v1/chat/completions",
-		upstreamKey:     cfg.UpstreamKey,
+		providers:       cfg.Providers,
+		adapters:        map[string]provider.Adapter{},
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
 		budget:          cfg.Budget,
 		policy:          cfg.Policy,
@@ -91,6 +92,9 @@ func New(cfg Config) *Gateway {
 	}
 	for key, app := range cfg.AppKeys {
 		g.appKeys = append(g.appKeys, appKey{sha256.Sum256([]byte(key)), app})
+	}
+	for name, e := range cfg.Providers {
+		g.adapters[name] = provider.New(e)
 	}
 
 	g.mux = http.NewServeMux()
@@ -192,36 +196,47 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	who := []any{"app", caller.App, "end_user", caller.EndUserID}
 	var (
-		chat  *openai.Chat
-		hold  *budget.Hold
-		meter *openai.Meter
+		chat   *openai.Chat
+		hold   *budget.Hold
+		target budget.Target
+		call   = provider.Passthrough(g.providers["openai"], body)
+		maxOut int64
 	)
 	if g.budget != nil {
 		if chat, err = openai.ParseChat(body); err != nil {
 			writeParseError(w, err)
 			return
 		}
+		// An unknown name gets no targets, which Admit refuses.
+		var targets []budget.TargetDemand
+		if route := g.policy.Route(chat.Model); route != nil {
+			target = route[0]
+			if call, err = g.adapters[target.Provider].Prepare(chat, target.Model); err != nil {
+				writeParseError(w, err)
+				return
+			}
+			targets = []budget.TargetDemand{{Model: target.Model, InputTokens: chat.InputTokens(g.policy.InputBounds(target.Model))}}
+		}
 		acct := budget.Account{App: caller.App, User: caller.EndUserID}
-		target := budget.TargetDemand{Model: chat.Model, InputTokens: chat.InputTokens(g.policy.InputBounds(chat.Model))}
-		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand([]budget.TargetDemand{target})); err != nil {
+		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand(targets)); err != nil {
 			g.metrics.observeRefusal(caller.App, err)
 			writeBudgetError(w, r, err, who)
 			return
 		}
 		g.pending.add()
-		body, meter = chat.Rewrite(hold.MaxOutputTokens()), chat.Meter()
+		maxOut = hold.MaxOutputTokens()
 	}
 
-	status, out, err := g.forward(w, r, body, meter, &t)
+	status, out, dec, err := g.forward(w, r, call, maxOut, &t)
 	level := slog.LevelInfo
 	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start))
 	if hold == nil {
 		g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
 	} else {
-		g.metrics.observeRequest(caller.App, hold.Tier(), chat.Model, chat.Stream, status, out, t)
-		charge, label := settlement(chat.Model, status, out, meter)
-		attrs = append(attrs, "model", chat.Model, "charge", label)
-		f := requestFacts{caller: caller, model: chat.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
+		g.metrics.observeRequest(caller.App, hold.Tier(), target.Model, chat.Stream, status, out, t)
+		charge, label := settlement(target.Model, status, out, dec)
+		attrs = append(attrs, "model", target.Model, "charge", label)
+		f := requestFacts{caller: caller, model: target.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
 		go func() {
 			defer g.pending.done()
 			g.finish(hold, charge, f)
@@ -253,35 +268,40 @@ const (
 	outcomeUpstreamTruncated outcome = "upstream_truncated"
 )
 
-// forward returns the status sent to the client (0 if none), how the request ended, and
-// the upstream error behind an upstream outcome. A departed client doesn't cancel the
-// upstream request: forward reads it to the end so the meter sees the usage report.
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m *openai.Meter, t *requestTimes) (int, outcome, error) {
+// forward makes one upstream attempt and relays its response. It returns the status sent
+// to the client (0 if none), how the request ended, the decoder that read the body (nil if
+// none arrived), and the upstream error behind an upstream outcome.
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, call provider.Call, maxOut int64, t *requestTimes) (int, outcome, openai.Decoder, error) {
 	defer func() { t.end = time.Now() }()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.completionsURL, bytes.NewReader(body))
+	req, err := call.NewRequest(ctx, maxOut)
 	if err != nil {
 		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamUnavailable, err
+		return errUpstream.status, outcomeUpstreamUnavailable, nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+g.upstreamKey)
-	if accept := r.Header.Get("Accept"); accept != "" {
+	// The client's Accept reaches an upstream that speaks the client's format. A
+	// translating adapter sets its own.
+	if accept := r.Header.Get("Accept"); accept != "" && req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", accept)
 	}
-
 	t.upstreamReq = time.Now()
 	resp, err := g.client.Do(req)
 	if err != nil {
 		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamUnavailable, err
+		return errUpstream.status, outcomeUpstreamUnavailable, nil, err
 	}
 	defer resp.Body.Close()
-
-	copyResponseHeaders(w.Header(), resp.Header)
+	copyResponseHeaders(w.Header(), call.Header(resp.Header))
 	w.WriteHeader(resp.StatusCode)
+	dec := call.NewDecoder()
+	out, err := relay(w, r, resp.Body, dec, t)
+	return resp.StatusCode, out, dec, err
+}
 
+// relay copies a response body to the client through dec. A departed client doesn't stop
+// it: relay reads the body to the end so dec sees the usage report.
+func relay(w http.ResponseWriter, r *http.Request, body io.Reader, dec openai.Decoder, t *requestTimes) (outcome, error) {
 	rc := http.NewResponseController(w)
 	clientGone := false
 	send := func(p []byte) {
@@ -300,34 +320,33 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, body []byte, m
 	}
 	buf := make([]byte, 32<<10)
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := body.Read(buf)
 		if n > 0 && t.firstByte.IsZero() {
 			t.firstByte = time.Now()
 		}
-		p := buf[:n]
-		if m != nil {
-			mark := time.Now()
-			p = m.Filter(p)
-			t.filter += time.Since(mark)
-		}
+		mark := time.Now()
+		p, decErr := dec.Filter(buf[:n])
+		t.filter += time.Since(mark)
 		send(p)
-		if readErr == io.EOF && m != nil {
-			mark := time.Now()
-			end := m.End()
+		if decErr == nil && readErr == io.EOF {
+			mark = time.Now()
+			p, decErr = dec.End()
 			t.filter += time.Since(mark)
-			send(end)
+			send(p)
 		}
 		switch {
+		case decErr != nil:
+			return outcomeUpstreamTruncated, decErr
 		case readErr == nil:
 		case clientGone:
 			if readErr == io.EOF {
 				readErr = nil
 			}
-			return resp.StatusCode, outcomeClientGone, readErr
+			return outcomeClientGone, readErr
 		case readErr == io.EOF:
-			return resp.StatusCode, outcomeOK, nil
+			return outcomeOK, nil
 		default:
-			return resp.StatusCode, outcomeUpstreamTruncated, readErr
+			return outcomeUpstreamTruncated, readErr
 		}
 	}
 }

@@ -317,7 +317,7 @@ type Call interface {
 	// NewDecoder decodes one committed 2xx response.
 	NewDecoder() openai.Decoder
 	// Header is what the gateway sends the client on commit. For OpenAI it is the
-	// upstream's own headers, filtered; for the others it is the gateway's own.
+	// upstream's own headers; for the others it is the gateway's own. The gateway then drops hop-by-hop and account headers from either.
 	Header(upstream http.Header) http.Header
 	// ErrorBody turns a final non-2xx upstream body into an OpenAI-shaped error body.
 	ErrorBody(status int, body []byte) []byte

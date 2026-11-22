@@ -150,14 +150,14 @@ func TestRewrite(t *testing.T) {
 			`{"model":"m","stream":true,"messages":[{"role":"user","content":"x"}],"max_completion_tokens":3,"stream_options":{"include_obfuscation":false,"include_usage":true}}`,
 		},
 		{
-			"non-stream: no stream_options added",
-			`{"model":"m","messages":[{"role":"user","content":"x"}]}`,
+			"non-stream: no stream_options added, model set to the target",
+			`{"model":"fast","messages":[{"role":"user","content":"x"}]}`,
 			1024,
 			`{"model":"m","messages":[{"role":"user","content":"x"}],"max_completion_tokens":1024}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := string(mustParse(t, tc.body).Rewrite(tc.maxOut))
+			got := string(mustParse(t, tc.body).Rewrite("m", tc.maxOut))
 			if got != tc.want {
 				t.Fatalf("got  %s\nwant %s", got, tc.want)
 			}

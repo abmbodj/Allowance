@@ -20,6 +20,7 @@ import (
 
 	"github.com/abmbodj/allowance/internal/gateway"
 	"github.com/abmbodj/allowance/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/provider"
 )
 
 const (
@@ -36,10 +37,9 @@ func serve(t *testing.T, h http.Handler) *httptest.Server {
 
 func config(upstreamURL string) gateway.Config {
 	return gateway.Config{
-		UpstreamBaseURL: upstreamURL,
-		UpstreamKey:     upstreamKey,
-		AppKeys:         map[string]string{appKey: "riven", "locy-app-secret": "locy"},
-		Metrics:         prometheus.NewRegistry(),
+		Providers: map[string]provider.Endpoint{"openai": {Kind: provider.OpenAI, BaseURL: upstreamURL, Key: upstreamKey}},
+		AppKeys:   map[string]string{appKey: "riven", "locy-app-secret": "locy"},
+		Metrics:   prometheus.NewRegistry(),
 	}
 }
 
@@ -155,7 +155,7 @@ func TestNonStreamRoundTrip(t *testing.T) {
 		mock.ServeHTTP(w, r)
 	}))
 
-	resp := post(t, t.Context(), gw, chatBody, authed)
+	resp := post(t, t.Context(), gw, chatBody, map[string]string{"Authorization": "Bearer " + appKey, "X-End-User-ID": "user-1", "Accept": "application/json"})
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -175,6 +175,9 @@ func TestNonStreamRoundTrip(t *testing.T) {
 	}
 	if auth := seen.Get("Authorization"); auth != "Bearer "+upstreamKey {
 		t.Fatalf("upstream Authorization = %q, want gateway key", auth)
+	}
+	if accept := seen.Get("Accept"); accept != "application/json" {
+		t.Fatalf("upstream Accept = %q, want the client's", accept)
 	}
 	for k, vs := range seen {
 		for _, v := range vs {

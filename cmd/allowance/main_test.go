@@ -12,6 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/provider"
 )
 
 func TestLoadBudgetEnv(t *testing.T) {
@@ -55,6 +58,23 @@ func TestOpenBudgetFailsFast(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("models: {}\napps: {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	anthropic := filepath.Join(t.TempDir(), "anthropic.yaml")
+	if err := os.WriteFile(anthropic, []byte(`
+models:
+  m: {provider: anthropic, input: "1", output: "1", image_token_cap: 1, segment_overhead_tokens: 0, base_overhead_tokens: 0}
+apps:
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 1, per: 1s, burst: 1}
+        daily_cap: "1"
+        monthly_cap: "1"
+        completion_tokens: {default: 1, max: 1}
+        models: [m]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, policy string
 		apps         map[string]string
@@ -63,10 +83,11 @@ func TestOpenBudgetFailsFast(t *testing.T) {
 		{"missing policy file", "nope.yaml", map[string]string{"k": "riven"}, "ALLOWANCE_POLICY"},
 		{"invalid policy", bad, map[string]string{"k": "riven"}, "at least one app"},
 		{"app without a policy", example, map[string]string{"k": "riven", "k2": "locy"}, `"locy"`},
+		{"provider without an endpoint", anthropic, map[string]string{"k": "riven"}, `provider "anthropic"`},
 		{"Redis unreachable", example, map[string]string{"k": "riven"}, "unreachable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := openBudget(t.Context(), "redis://127.0.0.1:1", tc.policy, tc.apps)
+			_, _, err := openBudget(t.Context(), "redis://127.0.0.1:1", tc.policy, gateway.Config{AppKeys: tc.apps, Providers: map[string]provider.Endpoint{"openai": {}}})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want one mentioning %s", err, tc.want)
 			}

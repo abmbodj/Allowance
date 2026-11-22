@@ -70,9 +70,10 @@ func (c *Chat) Demand(targets []budget.TargetDemand) budget.Demand {
 	return budget.Demand{Route: c.Model, Targets: targets, MaxOutputTokens: c.maxOut, N: c.n}
 }
 
-// Rewrite returns the upstream body: max_completion_tokens set to maxOut in place of either
-// limit field, and include_usage forced on streams. Other fields keep their order and bytes.
-func (c *Chat) Rewrite(maxOut int64) []byte {
+// Rewrite returns the upstream body: model set to the target's model id, max_completion_tokens
+// set to maxOut in place of either limit field, and include_usage forced on streams. Other
+// fields keep their order and bytes.
+func (c *Chat) Rewrite(model string, maxOut int64) []byte {
 	var b bytes.Buffer
 	b.WriteByte('{')
 	field := func(k string, v []byte) {
@@ -86,6 +87,11 @@ func (c *Chat) Rewrite(maxOut int64) []byte {
 	}
 	for _, k := range c.keys {
 		if k == "max_tokens" || k == "max_completion_tokens" || (c.Stream && k == "stream_options") {
+			continue
+		}
+		if k == "model" {
+			v, _ := json.Marshal(model)
+			field(k, v)
 			continue
 		}
 		field(k, c.fields[k])

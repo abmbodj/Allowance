@@ -7,6 +7,16 @@ import (
 	"github.com/abmbodj/allowance/internal/budget"
 )
 
+// Decoder turns a committed upstream body into the bytes the client gets, in OpenAI wire
+// format, and finds the usage on the way. The caller passes every upstream byte through
+// Filter, even after the client left, then calls End once at EOF. An error means the
+// upstream body broke its protocol, so the response is truncated.
+type Decoder interface {
+	Filter(p []byte) ([]byte, error)
+	End() ([]byte, error)
+	Usage() (budget.Usage, bool)
+}
+
 // maxMeterBytes bounds what the meter holds: the whole body of a non-stream response, or one
 // event of a stream. Past it the meter stops looking and the request keeps its reservation.
 const maxMeterBytes = 4 << 20
@@ -26,8 +36,11 @@ func (c *Chat) Meter() *Meter {
 }
 
 // Filter takes the next upstream bytes and returns the bytes the client should get. When the
-// usage chunk is hidden, it holds back an incomplete event until its end arrives.
-func (m *Meter) Filter(p []byte) []byte {
+// usage chunk is hidden, it holds back an incomplete event until its end arrives. It never
+// fails.
+func (m *Meter) Filter(p []byte) ([]byte, error) { return m.filter(p), nil }
+
+func (m *Meter) filter(p []byte) []byte {
 	if m.blind {
 		return p
 	}
@@ -64,8 +77,11 @@ func (m *Meter) Filter(p []byte) []byte {
 	return out
 }
 
-// End is called at the end of the upstream body and returns any bytes still owed to the client.
-func (m *Meter) End() []byte {
+// End is called at the end of the upstream body and returns any bytes still owed to the
+// client. It never fails.
+func (m *Meter) End() ([]byte, error) { return m.end(), nil }
+
+func (m *Meter) end() []byte {
 	if m.blind {
 		return nil
 	}
