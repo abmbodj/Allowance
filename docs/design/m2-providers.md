@@ -632,7 +632,7 @@ Every label is bounded by the policy or a fixed enum. `provider` is an endpoint 
 | `allowance_upstream_ttfb_seconds{provider,model,stream}` | `provider` added. Measured on the committed attempt only. |
 | tokens, cost, charged | `model` is the served model, so cost is at the price actually billed. |
 
-PR 4 ships `0002_no_response.sql`, which adds `upstream_no_response` to the outcome check so the loop's rows are accepted. Ledger, migration `0003_routes.sql`:
+PR 4 ships `0002_no_response.sql`, which adds `upstream_no_response` to the outcome check so the loop's rows are accepted. It adds the check `not valid` and then validates it, so the scan does not hold inserts off. `ledger.Open` refuses a database whose check lacks that outcome, naming the file, because the writer would otherwise drop each such row as poison. Compose applies migrations only to an empty volume, so an existing database needs 0002 applied by hand before the gateway rolls. Ledger, migration `0003_routes.sql`:
 
 ```sql
 alter table allowance.requests
