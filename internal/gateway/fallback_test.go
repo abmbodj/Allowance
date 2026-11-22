@@ -344,6 +344,8 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	primary, backup := status(503), status(503)
 	cfg := fallbackConfig(t, serve(t, primary).URL, serve(t, backup).URL, rdb)
 	cfg.Resilience.Breaker.Failures = 1
+	reg := prometheus.NewRegistry()
+	cfg.Metrics = reg
 	gw := serve(t, gateway.New(cfg))
 	user := newUser(t)
 
@@ -357,6 +359,9 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	}
 	if got := primary.calls.Load() + backup.calls.Load(); got != calls {
 		t.Fatalf("%d attempts while every breaker was open", got-calls)
+	}
+	if sum, n := sample(t, reg, "allowance_gateway_overhead_seconds", map[string]string{"phase": "pre"}); n != 1 || sum < 0 {
+		t.Fatalf("pre overhead %vs over %d requests, want only the request that made attempts observed", sum, n)
 	}
 	waitCounter(t, rdb, user, 0)
 }
