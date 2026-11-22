@@ -198,8 +198,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var (
 		chat   *openai.Chat
 		hold   *budget.Hold
-		target budget.Target
-		call   = provider.Passthrough(g.providers["openai"], body)
+		p      = plan{{target: budget.Target{Provider: "openai"}, call: provider.Passthrough(g.providers["openai"], body)}}
 		maxOut int64
 	)
 	if g.budget != nil {
@@ -207,18 +206,12 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeParseError(w, err)
 			return
 		}
-		// An unknown name gets no targets, which Admit refuses.
-		var targets []budget.TargetDemand
-		if route := g.policy.Route(chat.Model); route != nil {
-			target = route[0]
-			if call, err = g.adapters[target.Provider].Prepare(chat, target.Model); err != nil {
-				writeParseError(w, err)
-				return
-			}
-			targets = []budget.TargetDemand{{Model: target.Model, InputTokens: chat.InputTokens(g.policy.InputBounds(target.Model))}}
+		if p, err = g.plan(chat); err != nil {
+			writeParseError(w, err)
+			return
 		}
 		acct := budget.Account{App: caller.App, User: caller.EndUserID}
-		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand(targets)); err != nil {
+		if hold, err = g.budget.Admit(r.Context(), acct, p.demand(chat, g.policy)); err != nil {
 			g.metrics.observeRefusal(caller.App, err)
 			writeBudgetError(w, r, err, who)
 			return
@@ -227,7 +220,9 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxOut = hold.MaxOutputTokens()
 	}
 
-	status, out, dec, err := g.forward(w, r, call, maxOut, &t)
+	// One attempt on the first eligible target until the attempt loop lands.
+	target := p[0].target
+	status, out, dec, err := g.forward(w, r, p[0].call, maxOut, &t)
 	level := slog.LevelInfo
 	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start))
 	if hold == nil {
