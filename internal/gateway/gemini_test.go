@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
@@ -57,4 +61,38 @@ func TestGeminiFallback_ChargesThinkingAsOutput(t *testing.T) {
 	}
 	prompt := int64(len(`[{"role":"user","parts":[{"text":"hi"}]}]`))/4 + 1
 	waitCounter(t, rdb, user, (prompt-cached)*300+cached*30+(chunks+thoughts)*2500)
+}
+
+// geminiFirstPolicy routes to Gemini first, then OpenAI.
+var geminiFirstPolicy = strings.Replace(geminiPolicy, "[gpt-5.4-mini, gemini-2.5-flash]", "[gemini-2.5-flash, gpt-5.4-mini]", 1)
+
+func geminiFirstConfig(t *testing.T, geminiURL, openaiURL string, rdb *redis.Client) gateway.Config {
+	t.Helper()
+	p, err := budget.ParsePolicy([]byte(geminiFirstPolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config(openaiURL)
+	cfg.Providers["gemini"] = provider.Endpoint{Kind: provider.Gemini, BaseURL: geminiURL, Key: "g-key"}
+	cfg.Policy, cfg.Budget = p, budget.New(budget.Config{Redis: rdb, Policy: p})
+	return cfg
+}
+
+// Gemini always streams upstream, so the stream header timeout bounds its headers, even
+// for a client that did not ask for a stream.
+func TestGeminiFallback_StreamHeaderTimeoutBoundsANonStreamClient(t *testing.T) {
+	hung := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	})
+	rdb := newRedis(t, redisURL(t))
+	cfg := geminiFirstConfig(t, serve(t, hung).URL, serve(t, status(503)).URL, rdb)
+	cfg.Resilience = gateway.Resilience{StreamHeaderTimeout: 200 * time.Millisecond, HeaderTimeout: 10 * time.Second}
+	gw := serve(t, gateway.New(cfg))
+	start := time.Now()
+	resp := post(t, t.Context(), gw, `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}]}`, newUser(t))
+	resp.Body.Close()
+	if took := time.Since(start); resp.StatusCode != http.StatusGatewayTimeout || took > 2*time.Second {
+		t.Fatalf("status %d after %v, want 504 within the 200ms stream header timeout", resp.StatusCode, took)
+	}
 }

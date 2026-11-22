@@ -151,6 +151,8 @@ func (c geminiCall) Header(upstream http.Header) http.Header {
 	return translatedHeader(upstream, c.stream)
 }
 
+func (c geminiCall) StreamsUpstream() bool { return true }
+
 // ErrorBody rewrites Gemini's {"error":{"code","message","status"}} as OpenAI's shape.
 func (c geminiCall) ErrorBody(status int, body []byte) []byte {
 	var e struct {
