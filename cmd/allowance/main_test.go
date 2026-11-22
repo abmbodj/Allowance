@@ -134,6 +134,23 @@ func TestLoadConfigBaseURL(t *testing.T) {
 	}
 }
 
+func TestLoadConfigConfiguresAnthropicOnlyWithAKey(t *testing.T) {
+	env := map[string]string{"OPENAI_API_KEY": "sk", "GATEWAY_APP_KEYS": "riven:k1"}
+	getenv := func(k string) string { return env[k] }
+	if _, cfg, err := loadConfig(getenv); err != nil || len(cfg.Providers) != 1 {
+		t.Fatalf("providers %v, err %v; want openai alone", cfg.Providers, err)
+	}
+	env["ANTHROPIC_API_KEY"] = "sk-ant"
+	_, cfg, err := loadConfig(getenv)
+	if want := (provider.Endpoint{Kind: provider.Anthropic, BaseURL: "https://api.anthropic.com", Key: "sk-ant"}); err != nil || cfg.Providers["anthropic"] != want {
+		t.Fatalf("anthropic %+v, err %v; want %+v", cfg.Providers["anthropic"], err, want)
+	}
+	env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com/v1"
+	if _, _, err := loadConfig(getenv); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_BASE_URL") {
+		t.Fatalf("a base URL with a path: err %v", err)
+	}
+}
+
 // drainRun serves a handler that blocks until released, starts a request to it, then runs
 // drain with the given server timeout. It reports whether the handler had finished when
 // wait ran.

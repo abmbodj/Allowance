@@ -48,6 +48,9 @@ type Call interface {
 	Header(upstream http.Header) http.Header
 	// ErrorBody turns a final non-2xx upstream body into an OpenAI-shaped error body.
 	ErrorBody(status int, body []byte) []byte
+	// StreamsUpstream is true when the upstream answers as a stream whatever the client
+	// asked, so its headers come before generation.
+	StreamsUpstream() bool
 }
 
 // New returns e's adapter. main validates the endpoint, so an unknown Kind panics.

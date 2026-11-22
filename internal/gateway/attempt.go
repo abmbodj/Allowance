@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -21,9 +22,11 @@ import (
 
 // Resilience tunes the attempt loop. The zero value means the defaults.
 type Resilience struct {
-	// StreamHeaderTimeout bounds request to 2xx headers for a stream. Default 30s.
+	// StreamHeaderTimeout bounds request to 2xx headers for a stream, and for any target
+	// that streams upstream whatever the client asked. Default 30s.
 	StreamHeaderTimeout time.Duration
-	// HeaderTimeout is the same for a non-stream, which gets headers only after generation.
+	// HeaderTimeout is the same for a non-stream to an upstream that answers in the
+	// client's format, which sends headers only after generation.
 	// Default 10m, the OpenAI SDK's request timeout.
 	HeaderTimeout time.Duration
 	// IdleTimeout bounds each upstream body read after commit. Default 2m, since a
@@ -60,6 +63,9 @@ type served struct {
 	out     outcome
 	decoder openai.Decoder
 	err     error
+	// committedToClient is set once the status line went to the client, with the first
+	// response byte. Before that a truncated answer can still become a clean 502.
+	committedToClient bool
 }
 
 // class is what one attempt's result allows next.
@@ -158,10 +164,6 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, p plan, maxOut i
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
 	defer cancel()
 	res := g.resilience
-	timeout := res.HeaderTimeout
-	if stream {
-		timeout = res.StreamHeaderTimeout
-	}
 	first, allOpen := time.Now(), true
 	var last struct {
 		call   provider.Call
@@ -197,6 +199,10 @@ targets:
 			if t.firstReq.IsZero() {
 				t.firstReq = t.upstreamReq
 			}
+			timeout := res.HeaderTimeout
+			if stream || pl.call.StreamsUpstream() {
+				timeout = res.StreamHeaderTimeout
+			}
 			resp, wrote, timer, err := g.do(ctx, pl.call, r.Header.Get("Accept"), maxOut, timeout)
 			c := classify(wrote, resp, err)
 			if c == committed && !timer.Stop() {
@@ -220,9 +226,18 @@ targets:
 				} else {
 					w.Header().Del("X-Allowance-Model")
 				}
-				w.WriteHeader(resp.StatusCode)
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
-				s.out, s.err = relay(w, r, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
+				s.out, s.committedToClient, s.err = relay(w, r, resp.StatusCode, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
+				// A refusal in the body before any message began is proven unbilled, and
+				// nothing reached the client, so the next target may serve.
+				unbilled := s.out == outcomeUpstreamTruncated && !s.committedToClient && errors.Is(s.err, provider.ErrNotStarted)
+				if s.out == outcomeUpstreamTruncated && !s.committedToClient && !unbilled {
+					// Nothing reached the client yet, as with an aggregated answer, so it
+					// gets a clean error instead of a broken connection.
+					clear(w.Header())
+					errUpstream.write(w)
+					s.status = errUpstream.status
+				}
 				// Headers alone do not show a healthy provider: a body cut short is a failure,
 				// and one read to its end, even for a departed client, is a success.
 				switch {
@@ -232,6 +247,11 @@ targets:
 					br.Failure()
 				default:
 					ticket.Report(breaker.Failure)
+				}
+				if unbilled {
+					clear(w.Header())
+					s.status, s.decoder = 0, nil
+					continue targets
 				}
 				return s
 			case noResponse:

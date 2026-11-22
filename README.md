@@ -8,6 +8,7 @@ Allowance is an LLM gateway that caps each end user's spend by subscription tier
 | --- | --- |
 | `OPENAI_BASE_URL` | Upstream origin, default `https://api.openai.com`. |
 | `OPENAI_API_KEY` | Upstream key. Required. |
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | Anthropic origin, default `https://api.anthropic.com`, and key. Configured only when the key is set. Startup fails when the policy prices a model on `provider: anthropic` without it. |
 | `GATEWAY_APP_KEYS` | `app:key,app:key`. Required. Every app needs an entry in the policy. |
 | `GATEWAY_ADDR` | Listen address, default `:8080`. |
 | `REDIS_URL` | Redis for budgets, such as `redis://localhost:6379/0`. |

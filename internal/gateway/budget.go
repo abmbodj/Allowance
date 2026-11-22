@@ -25,7 +25,9 @@ func settlement(s served) (budget.Charge, string) {
 			return budget.Actual(s.target.Model, u), "actual"
 		}
 	}
-	if s.out == outcomeUpstreamNoResponse {
+	// A truncated body was committed with 2xx headers, so it may be billed even when the
+	// client got a clean 502.
+	if s.out == outcomeUpstreamNoResponse || s.out == outcomeUpstreamTruncated {
 		return budget.Reserved(), "reserved"
 	}
 	if s.out == outcomeUpstreamUnavailable || s.status < 200 || s.status > 299 {

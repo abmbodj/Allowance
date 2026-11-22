@@ -260,7 +260,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		level, attrs = slog.LevelWarn, append(attrs, "err", err)
 	}
 	slog.Log(r.Context(), level, "chat completion", attrs...)
-	if out == outcomeUpstreamTruncated {
+	if out == outcomeUpstreamTruncated && s.committedToClient {
 		// The status line is already sent, so breaking the connection is the only way to
 		// tell the client its response is incomplete.
 		panic(http.ErrAbortHandler)
@@ -296,16 +296,30 @@ const (
 	outcomeUpstreamNoResponse outcome = "upstream_no_response"
 )
 
-// relay copies a response body to the client through dec. A departed client doesn't stop
-// it: relay reads the body to the end so dec sees the usage report.
-func relay(w http.ResponseWriter, r *http.Request, body io.Reader, dec openai.Decoder, t *requestTimes) (outcome, error) {
+// relay copies a response body to the client through dec, sending status with the first
+// byte dec lets through. A departed client doesn't stop it: relay reads the body to the
+// end so dec sees the usage report. committed reports whether the status was sent, which
+// a truncated body leaves false only when dec held everything back.
+func relay(w http.ResponseWriter, r *http.Request, status int, body io.Reader, dec openai.Decoder, t *requestTimes) (out outcome, committed bool, err error) {
 	rc := http.NewResponseController(w)
+	commit := func() {
+		if !committed {
+			w.WriteHeader(status)
+			committed = true
+		}
+	}
+	defer func() {
+		if out != outcomeUpstreamTruncated {
+			commit()
+		}
+	}()
 	clientGone := false
 	send := func(p []byte) {
 		clientGone = clientGone || r.Context().Err() != nil
 		if clientGone || len(p) == 0 {
 			return
 		}
+		commit()
 		if _, err := w.Write(p); err != nil {
 			clientGone = true
 			return
@@ -333,17 +347,17 @@ func relay(w http.ResponseWriter, r *http.Request, body io.Reader, dec openai.De
 		}
 		switch {
 		case decErr != nil:
-			return outcomeUpstreamTruncated, decErr
+			return outcomeUpstreamTruncated, committed, decErr
 		case readErr == nil:
 		case clientGone:
 			if readErr == io.EOF {
 				readErr = nil
 			}
-			return outcomeClientGone, readErr
+			return outcomeClientGone, committed, readErr
 		case readErr == io.EOF:
-			return outcomeOK, nil
+			return outcomeOK, committed, nil
 		default:
-			return outcomeUpstreamTruncated, readErr
+			return outcomeUpstreamTruncated, committed, readErr
 		}
 	}
 }
