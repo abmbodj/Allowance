@@ -442,8 +442,8 @@ type Config struct {
 
 type Resilience struct {
 	StreamHeaderTimeout time.Duration // request written -> 2xx headers, streams and translated providers. Default 30s.
-	HeaderTimeout       time.Duration // the same for OpenAI non-stream. Default 5m.
-	IdleTimeout         time.Duration // one upstream body read after commit. Default 60s.
+	HeaderTimeout       time.Duration // the same for OpenAI non-stream. Default 10m, as M3 and the OpenAI SDK.
+	IdleTimeout         time.Duration // one upstream body read after commit. Default 2m: reasoning streams can be silent.
 	RetryWindow         time.Duration // no new attempt starts after this since the first. Default 20s.
 	MaxAttempts         int           // across all targets. Default 4.
 	TriesPerTarget      int           // Default 2.
@@ -610,8 +610,8 @@ Timeouts, all in one place (`Resilience` defaults):
 | Dial | 5s (transport) | attempt: `retry`, unbilled |
 | TLS handshake | 10s (transport) | attempt: `retry`, unbilled |
 | Request written -> headers, streams and Anthropic/Gemini (always streamed upstream) | 30s | attempt: `noResponse`, Reserved |
-| Request written -> headers, OpenAI non-stream | 5m | attempt: `noResponse`, Reserved |
-| One upstream body read after commit (not the client's writes) | 60s | request: `upstream_truncated`, Reserved |
+| Request written -> headers, OpenAI non-stream | 10m (M3's value, the OpenAI SDK's request timeout) | attempt: `noResponse`, Reserved |
+| One upstream body read after commit (not the client's writes) | 2m (a reasoning model can stream nothing for over a minute) | request: `upstream_truncated`, Reserved |
 | Error body after non-2xx headers | the rest of the header timeout | attempt: classified by its status, the body dropped |
 | New attempts allowed | 20s since the first | loop: exhausted |
 | Whole request | 15m (`requestLifetime`, unchanged; `DefaultHoldTTL` still covers it) | request |

@@ -138,6 +138,15 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+// A non-stream gets headers only after generation, so it keeps M3's 10 minutes, the
+// OpenAI SDK's request timeout. A reasoning model can stream nothing for over a minute.
+func TestResilience_DefaultsLeaveRoomForLongGenerations(t *testing.T) {
+	got := Resilience{}.withDefaults()
+	if got.HeaderTimeout != 10*time.Minute || got.IdleTimeout != 2*time.Minute || got.StreamHeaderTimeout != 30*time.Second {
+		t.Fatalf("header %v, idle %v, stream header %v; want 10m, 2m and 30s", got.HeaderTimeout, got.IdleTimeout, got.StreamHeaderTimeout)
+	}
+}
+
 func TestRetryAfter(t *testing.T) {
 	now := time.Date(2096, 1, 1, 0, 0, 0, 0, time.UTC)
 	for v, want := range map[string]time.Duration{

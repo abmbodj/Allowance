@@ -23,9 +23,10 @@ type Resilience struct {
 	// StreamHeaderTimeout bounds request to 2xx headers for a stream. Default 30s.
 	StreamHeaderTimeout time.Duration
 	// HeaderTimeout is the same for a non-stream, which gets headers only after generation.
-	// Default 5m.
+	// Default 10m, the OpenAI SDK's request timeout.
 	HeaderTimeout time.Duration
-	// IdleTimeout bounds each body read after commit. Default 60s.
+	// IdleTimeout bounds each upstream body read after commit. Default 2m, since a
+	// reasoning model can stream nothing for over a minute.
 	IdleTimeout time.Duration
 	// RetryWindow is how long after the first attempt a new one may start. Default 20s.
 	RetryWindow time.Duration
@@ -37,8 +38,8 @@ type Resilience struct {
 
 func (r Resilience) withDefaults() Resilience {
 	r.StreamHeaderTimeout = cmp.Or(r.StreamHeaderTimeout, 30*time.Second)
-	r.HeaderTimeout = cmp.Or(r.HeaderTimeout, 5*time.Minute)
-	r.IdleTimeout = cmp.Or(r.IdleTimeout, time.Minute)
+	r.HeaderTimeout = cmp.Or(r.HeaderTimeout, 10*time.Minute)
+	r.IdleTimeout = cmp.Or(r.IdleTimeout, 2*time.Minute)
 	r.RetryWindow = cmp.Or(r.RetryWindow, 20*time.Second)
 	r.MaxAttempts = cmp.Or(r.MaxAttempts, 4)
 	r.TriesPerTarget = cmp.Or(r.TriesPerTarget, 2)
