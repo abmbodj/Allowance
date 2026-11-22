@@ -34,11 +34,12 @@ apps:
         models: [gpt-5.4-mini]
 `
 
-// Gemini's thinking tokens bill as output, so the served request is charged for them.
+// Gemini's thinking tokens bill as output, so the served request is charged for them. Pro
+// always thinks; the adapter turns thinking off only for Flash.
 func TestGeminiFallback_ChargesThinkingAsOutput(t *testing.T) {
 	const chunks, cached, thoughts = 4, 3, 6
 	rdb := newRedis(t, redisURL(t))
-	policy, err := budget.ParsePolicy([]byte(geminiPolicy))
+	policy, err := budget.ParsePolicy([]byte(strings.ReplaceAll(geminiPolicy, "gemini-2.5-flash", "gemini-2.5-pro")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +57,7 @@ func TestGeminiFallback_ChargesThinkingAsOutput(t *testing.T) {
 		Choices []struct{ Message struct{ Content string } }
 	}
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Allowance-Provider") != "gemini" || json.Unmarshal(raw, &c) != nil ||
-		c.Model != "gemini-2.5-flash" || c.Choices[0].Message.Content != "tok0 tok1 tok2 tok3 " {
+		c.Model != "gemini-2.5-pro" || c.Choices[0].Message.Content != "tok0 tok1 tok2 tok3 " {
 		t.Fatalf("status %d from %q: %s", resp.StatusCode, resp.Header.Get("X-Allowance-Provider"), raw)
 	}
 	prompt := int64(len(`[{"role":"user","parts":[{"text":"hi"}]}]`))/4 + 1

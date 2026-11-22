@@ -41,14 +41,19 @@ type geminiPart struct {
 }
 
 type geminiConfig struct {
-	MaxOutputTokens  int64    `json:"maxOutputTokens"`
-	Temperature      *float64 `json:"temperature,omitempty"`
-	TopP             *float64 `json:"topP,omitempty"`
-	StopSequences    []string `json:"stopSequences,omitempty"`
-	Seed             *int64   `json:"seed,omitempty"`
-	PresencePenalty  *float64 `json:"presencePenalty,omitempty"`
-	FrequencyPenalty *float64 `json:"frequencyPenalty,omitempty"`
-	ResponseMimeType string   `json:"responseMimeType,omitempty"`
+	MaxOutputTokens  int64           `json:"maxOutputTokens"`
+	ThinkingConfig   *geminiThinking `json:"thinkingConfig,omitempty"`
+	Temperature      *float64        `json:"temperature,omitempty"`
+	TopP             *float64        `json:"topP,omitempty"`
+	StopSequences    []string        `json:"stopSequences,omitempty"`
+	Seed             *int64          `json:"seed,omitempty"`
+	PresencePenalty  *float64        `json:"presencePenalty,omitempty"`
+	FrequencyPenalty *float64        `json:"frequencyPenalty,omitempty"`
+	ResponseMimeType string          `json:"responseMimeType,omitempty"`
+}
+
+type geminiThinking struct {
+	ThinkingBudget int64 `json:"thinkingBudget"`
 }
 
 func (a gemini) Prepare(chat *openai.Chat, model string) (Call, error) {
@@ -76,6 +81,12 @@ func (a gemini) Prepare(chat *openai.Chat, model string) (Call, error) {
 	}}
 	if p.JSON {
 		req.GenerationConfig.ResponseMimeType = "application/json"
+	}
+	// Gemini 2.5 thinks by default, inside maxOutputTokens, so a tier's small limit is
+	// spent on thoughts and the answer comes back empty, billed in full. Flash can turn
+	// thinking off, as OpenAI's chat models answer without it; Pro cannot.
+	if strings.HasPrefix(model, "gemini-2.5-flash") {
+		req.GenerationConfig.ThinkingConfig = &geminiThinking{ThinkingBudget: 0}
 	}
 	for i, m := range p.Messages {
 		param := fmt.Sprintf("messages[%d]", i)
