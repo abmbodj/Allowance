@@ -69,6 +69,9 @@ func (a gemini) Prepare(chat *openai.Chat, model string) (Call, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkConversation(chat, &p, "gemini"); err != nil {
+		return nil, err
+	}
 	if p.Schema != nil {
 		return nil, refuse("response_format", "gemini")
 	}

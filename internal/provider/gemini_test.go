@@ -21,7 +21,7 @@ func TestGemini_TranslatesTheRequest(t *testing.T) {
 	body := `{"model":"gpt-5.4-mini","messages":[` +
 		`{"role":"system","content":"be brief"},{"role":"developer","content":"no lists"},` +
 		`{"role":"user","content":[{"type":"text","text":"what is it?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]},` +
-		`{"role":"assistant","content":"a cat"},{"role":"user","content":""}],` +
+		`{"role":"assistant","content":"a cat"},{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"ok"}]}],` +
 		`"max_completion_tokens":500,"temperature":1.4,"top_p":0.9,"stop":["a","b","c","d","e"],"seed":3,` +
 		`"presence_penalty":0.5,"frequency_penalty":-0.5,"response_format":{"type":"json_object"},"n":1,"user":"u-1","stream":true}`
 	call, err := prepare(t, geminiEndpoint, body, "gemini-2.5-flash")
@@ -38,7 +38,7 @@ func TestGemini_TranslatesTheRequest(t *testing.T) {
 	var want map[string]any
 	json.Unmarshal([]byte(`{
 "contents":[{"role":"user","parts":[{"text":"what is it?"},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]},
-  {"role":"model","parts":[{"text":"a cat"}]},{"role":"user","parts":[{"text":""}]}],
+  {"role":"model","parts":[{"text":"a cat"}]},{"role":"user","parts":[{"text":"ok"}]}],
 "systemInstruction":{"parts":[{"text":"be brief"},{"text":"no lists"}]},
 "generationConfig":{"maxOutputTokens":64,"thinkingConfig":{"thinkingBudget":0},"temperature":1.4,"topP":0.9,"stopSequences":["a","b","c","d","e"],"seed":3,
   "presencePenalty":0.5,"frequencyPenalty":-0.5,"responseMimeType":"application/json"}}`), &want)
@@ -64,6 +64,11 @@ func TestGemini_RefusesWhatItCannotServe(t *testing.T) {
 		{"tool message", `{"model":"m","messages":[` + user + `,{"role":"tool","tool_call_id":"c","content":"1"}]}`, "messages[1].role"},
 		{"an image by URL", `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]}]}`, "messages[0].content[0]"},
 		{"system after the conversation began", `{"model":"m","messages":[` + user + `,{"role":"developer","content":"x"}]}`, "messages[1].role"},
+		// Gemini continues a final model turn, where OpenAI answers it.
+		{"a final assistant message", `{"model":"m","messages":[` + user + `,{"role":"assistant","content":"a"}]}`, "messages[1].role"},
+		{"no message besides the system prompt", `{"model":"m","messages":[{"role":"system","content":"x"}]}`, "messages"},
+		{"a message with no text", `{"model":"m","messages":[{"role":"user","content":""},` + user + `]}`, "messages[0].content"},
+		{"a stream option it does not know", with(`"stream":true,"stream_options":{"include_obfuscation":false}`), "stream_options"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call, err := prepare(t, geminiEndpoint, tc.body, "gemini-2.5-flash")
