@@ -8,7 +8,7 @@ The Opus candidate is the base because it allows at most one possibly-billed att
 
 Grafts from the Sonnet candidate:
 
-- **Anthropic cache writes.** Anthropic bills `cache_creation_input_tokens` above the base input price. An Anthropic model's policy entry gets a `cache_write_input` price, `budget.Usage` gains `CacheWriteInput`, and the reservation prices the input bound at the larger of `input` and `cache_write_input`, so a cache write can never overrun the hold.
+- **Anthropic cache writes.** Anthropic bills `cache_creation_input_tokens` above the base input price. An Anthropic model's policy entry gets a `cache_write_input` price, `budget.Usage` gains `CacheWriteInput`, and the reservation prices the input bound at the largest of `input`, `cached_input` and `cache_write_input`, so no split of input between fresh, cached and cache-write tokens can overrun the hold. `cache_write_input` defaults to `input`.
 - **Proof assertions.** The kill-primary test asserts `charged_nanos <= reserved_nanos` on every ledger row and that the ledger's charged sum per user equals the Redis day counter, besides the success ratio.
 
 Open product question, defaulted: an attempt that was written and got no headers is charged its reservation (`upstream_no_response`). That keeps the budget safe if the provider billed it. One run against real keys and an invoice can show whether `Nothing` is safe instead.
@@ -197,6 +197,10 @@ Invariant (in a doc comment on `quote`, and covered by the differential test): f
 ```go
 // InputTokens is the byte bound on input tokens under one model's bounds. Demand calls it.
 func (c *Chat) InputTokens(b budget.InputBounds) int64 { panic("not implemented") }
+
+// Demand fills in Route (the client's model), MaxOutputTokens and N, which only the Chat
+// knows. plan.demand passes one TargetDemand per eligible target.
+func (c *Chat) Demand(targets []budget.TargetDemand) budget.Demand { panic("not implemented") }
 
 // Fields lists the top-level keys present and not null, for adapters' allowlists.
 func (c *Chat) Fields() []string { panic("not implemented") }

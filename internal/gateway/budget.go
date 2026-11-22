@@ -18,9 +18,9 @@ import (
 
 // settlement is the design's table: usage seen is charged as reported; no upstream response
 // or a non-2xx status is charged nothing; anything else keeps the reservation.
-func settlement(status int, out outcome, m *openai.Meter) (budget.Charge, string) {
+func settlement(model string, status int, out outcome, m *openai.Meter) (budget.Charge, string) {
 	if u, ok := m.Usage(); ok {
-		return budget.Actual(u), "actual"
+		return budget.Actual(model, u), "actual"
 	}
 	if out == outcomeUpstreamUnavailable || status < 200 || status > 299 {
 		return budget.Nothing(), "nothing"

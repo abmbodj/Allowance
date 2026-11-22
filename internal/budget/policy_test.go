@@ -2,6 +2,7 @@ package budget
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -21,6 +22,17 @@ models:
     image_token_cap: 9000
     segment_overhead_tokens: 0
     base_overhead_tokens: 3
+  claude-haiku-4-5:
+    provider: anthropic
+    input: "1"
+    cached_input: "0.1"
+    cache_write_input: "1.25"
+    output: "5"
+    image_token_cap: 1600
+    segment_overhead_tokens: 8
+    base_overhead_tokens: 16
+routes:
+  fast: [gpt-5.4-mini, claude-haiku-4-5]
 apps:
   riven:
     default_tier: free
@@ -36,7 +48,7 @@ apps:
         daily_cap: "5"
         monthly_cap: "9007199.254740992"
         completion_tokens: {default: 2048, max: 16384}
-        models: [gpt-5.4-mini, gpt-5.4]
+        models: [gpt-5.4-mini, gpt-5.4, fast]
 `
 
 func mustPolicy(t *testing.T, yaml string) *Policy {
@@ -62,6 +74,8 @@ func TestParsePolicy_PricesAreExactNanosPerToken(t *testing.T) {
 		{"gpt-5.4", Usage{Input: 1}, 2500},
 		{"gpt-5.4", Usage{CachedInput: 1}, 2500},
 		{"gpt-5.4", Usage{Output: 1}, 15_000},
+		{"gpt-5.4", Usage{CacheWriteInput: 1}, 2500},
+		{"claude-haiku-4-5", Usage{Input: 10, CachedInput: 10, CacheWriteInput: 10, Output: 10}, 10_000 + 1000 + 12_500 + 50_000},
 	} {
 		if got, ok := p.prices[tc.model].cost(tc.usage); !ok || got != tc.want {
 			t.Errorf("%s %+v cost %d, %t, want %d", tc.model, tc.usage, got, ok, tc.want)
@@ -107,6 +121,13 @@ func TestParsePolicy_RejectsWithFieldName(t *testing.T) {
   gpt-5.4:`, "models.gpt-5.4-mini.base_overhead_tokens"},
 		{"app name breaks the key hash tag", `  riven:`, `  "riven:x":`, "apps.riven:x"},
 		{"misspelled field", `daily_cap: "0.50"`, `daily_cpa: "0.50"`, "daily_cpa"},
+		{"provider name not lowercase", `provider: anthropic`, `provider: Anthropic`, "models.claude-haiku-4-5.provider"},
+		{"cache write price below a nano-dollar", `cache_write_input: "1.25"`, `cache_write_input: "1.2345"`, "models.claude-haiku-4-5.cache_write_input"},
+		{"route with no targets", `fast: [gpt-5.4-mini, claude-haiku-4-5]`, `fast: []`, "routes.fast"},
+		{"route with five targets", `fast: [gpt-5.4-mini, claude-haiku-4-5]`, `fast: [gpt-5.4-mini, claude-haiku-4-5, gpt-5.4, gpt-5.4-mini, gpt-5.4]`, "routes.fast"},
+		{"route target listed twice", `fast: [gpt-5.4-mini, claude-haiku-4-5]`, `fast: [gpt-5.4-mini, gpt-5.4-mini]`, "routes.fast"},
+		{"route target unpriced", `fast: [gpt-5.4-mini, claude-haiku-4-5]`, `fast: [gpt-5.4-mini, gpt-6]`, "routes.fast"},
+		{"a route's fallback target costs more than the cap", `output: "5"`, `output: "400"`, "apps.riven.tiers.supporter.completion_tokens.max"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			yaml := strings.Replace(testPolicy, tc.old, tc.new, 1)
@@ -124,6 +145,29 @@ func TestParsePolicy_RejectsWithFieldName(t *testing.T) {
 func TestParsePolicy_CapExactlyAtLimitAndMaxCompletionExactlyAtCap(t *testing.T) {
 	// 4096 output tokens at 4500 nanos each cost exactly 0.018432 dollars.
 	mustPolicy(t, strings.Replace(testPolicy, `daily_cap: "0.50"`, `daily_cap: "0.018432"`, 1))
+}
+
+func TestPolicy_Routes(t *testing.T) {
+	mini, haiku := Target{"openai", "gpt-5.4-mini"}, Target{"anthropic", "claude-haiku-4-5"}
+	p := mustPolicy(t, testPolicy)
+	for name, want := range map[string][]Target{"fast": {mini, haiku}, "gpt-5.4-mini": {mini}, "gpt-6": nil} {
+		if got := p.Route(name); !slices.Equal(got, want) {
+			t.Errorf("Route(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if got := p.Providers(); !slices.Equal(got, []string{"anthropic", "openai"}) {
+		t.Errorf("Providers() = %v", got)
+	}
+
+	// A route named like a priced model replaces its implicit route, and other routes
+	// still mean the model itself.
+	p = mustPolicy(t, strings.Replace(testPolicy, "  fast: [gpt-5.4-mini, claude-haiku-4-5]", "  fast: [gpt-5.4-mini]\n  gpt-5.4-mini: [claude-haiku-4-5, gpt-5.4-mini]", 1))
+	if got := p.Route("gpt-5.4-mini"); !slices.Equal(got, []Target{haiku, mini}) {
+		t.Errorf("overridden route = %v", got)
+	}
+	if got := p.Route("fast"); !slices.Equal(got, []Target{mini}) {
+		t.Errorf("route through an overridden name = %v", got)
+	}
 }
 
 func TestPolicy_InputBounds(t *testing.T) {

@@ -33,31 +33,33 @@ func TestParseChat_Demand(t *testing.T) {
 		{
 			"string content, defaults",
 			`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}]}`,
-			1, 0, budget.Demand{Model: "gpt-5.4-mini", N: 1},
+			1, 0, budget.Demand{Route: "gpt-5.4-mini", N: 1},
 		},
 		{
 			"parts, images, tools and tool calls are segments",
 			`{"model":"m","messages":[{"role":"system","content":"be brief"},{"role":"user","content":[{"type":"text","text":"what is this"},` + image + `,` + image + `]},` +
 				`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}],` +
 				`"tools":[{"type":"function","function":{"name":"f","parameters":{}}},{"type":"function","function":{"name":"g"}}],"n":3,"max_tokens":50}`,
-			3 + 3 + 1 + 2, 2, budget.Demand{Model: "m", MaxOutputTokens: ptr(50), N: 3},
+			3 + 3 + 1 + 2, 2, budget.Demand{Route: "m", MaxOutputTokens: ptr(50), N: 3},
 		},
 		{
 			"max_completion_tokens and nulls",
 			`{"model":"m","messages":[{"role":"user","content":"x"}],"max_completion_tokens":7,"audio":null,"service_tier":"default","modalities":["text"],"n":null}`,
-			1, 0, budget.Demand{Model: "m", MaxOutputTokens: ptr(7), N: 1},
+			1, 0, budget.Demand{Route: "m", MaxOutputTokens: ptr(7), N: 1},
 		},
 		{
 			"unknown model still yields a demand",
 			`{"model":"gpt-9","messages":[{"role":"user","content":"x"}],"metadata":{"k":"v"}}`,
-			1, 0, budget.Demand{Model: "gpt-9", N: 1},
+			1, 0, budget.Demand{Route: "gpt-9", N: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := mustParse(t, tc.body).Demand(bounds)
+			chat := mustParse(t, tc.body)
+			target := budget.TargetDemand{Model: "t", InputTokens: chat.InputTokens(bounds)}
+			got := chat.Demand([]budget.TargetDemand{target})
 			images := int64(tc.images)
-			tc.want.InputTokens = int64(len(tc.body)) - images*int64(len(url)) + images*bounds.ImageTokens + tc.segments*bounds.SegmentTokens + bounds.BaseTokens
-			if got.Model != tc.want.Model || got.InputTokens != tc.want.InputTokens || got.N != tc.want.N ||
+			wantIn := int64(len(tc.body)) - images*int64(len(url)) + images*bounds.ImageTokens + tc.segments*bounds.SegmentTokens + bounds.BaseTokens
+			if got.Route != tc.want.Route || target.InputTokens != wantIn || len(got.Targets) != 1 || got.Targets[0] != target || got.N != tc.want.N ||
 				(got.MaxOutputTokens == nil) != (tc.want.MaxOutputTokens == nil) ||
 				(got.MaxOutputTokens != nil && *got.MaxOutputTokens != *tc.want.MaxOutputTokens) {
 				t.Fatalf("got %+v (max %v), want %+v (max %v)", got, got.MaxOutputTokens, tc.want, tc.want.MaxOutputTokens)

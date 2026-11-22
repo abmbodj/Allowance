@@ -55,7 +55,7 @@ const (
 	freeDailyCap = 3_000_000
 )
 
-var small = Demand{Model: "small", InputTokens: 100}
+var small = one("small", 100)
 
 // noon is today at 12:00 UTC. Period keys expire on real time, so a fixed past date
 // would make Redis drop every counter on creation.
@@ -242,7 +242,7 @@ func TestContention_100ParallelAtEdge(t *testing.T) {
 	for i, h := range admitted {
 		u := Usage{Input: int64(i), CachedInput: 3, Output: int64(i % 7)}
 		want += int64(i)*1000 + 3*500 + int64(i%7)*2000
-		if rec := h.Settle(ctx, Actual(u)); rec.Result != Settled {
+		if rec := h.Settle(ctx, Actual("small", u)); rec.Result != Settled {
 			t.Fatalf("settle %+v, want settled", rec)
 		}
 	}
@@ -267,7 +267,7 @@ func TestSettle(t *testing.T) {
 	t.Run("actual, then repeats return the first charge and change nothing", func(t *testing.T) {
 		acct := account(t, "riven")
 		h := mustAdmit(t, b, acct, small)
-		rec := h.Settle(ctx, Actual(Usage{Output: 10}))
+		rec := h.Settle(ctx, Actual("small", Usage{Output: 10}))
 		want := Receipt{HoldID: h.ID(), Tier: "free", Month: monthStart,
 			Reserved: freeAmount, Usage: &Usage{Output: 10}, Cost: 20_000, Charged: 20_000, Result: Settled}
 		if rec.Usage == nil || *rec.Usage != *want.Usage {
@@ -283,7 +283,7 @@ func TestSettle(t *testing.T) {
 		if ttl := rdb.PTTL(ctx, h.key).Val(); ttl <= 0 || ttl > DefaultHoldTTL {
 			t.Fatalf("settled hold has ttl %s, want it to expire within the hold lifetime", ttl)
 		}
-		for _, c := range []Charge{Actual(Usage{Output: 50}), Nothing(), Reserved()} {
+		for _, c := range []Charge{Actual("small", Usage{Output: 50}), Nothing(), Reserved()} {
 			if rec := h.Settle(ctx, c); rec.Result != Settled || rec.Charged != 20_000 {
 				t.Fatalf("repeat settle %+v, want the first settle's result and charge 20000", rec)
 			}
@@ -294,7 +294,7 @@ func TestSettle(t *testing.T) {
 	})
 	t.Run("a repeat of an overrun is still an overrun", func(t *testing.T) {
 		h := mustAdmit(t, b, account(t, "riven"), small)
-		first := h.Settle(ctx, Actual(Usage{Output: 1000}))
+		first := h.Settle(ctx, Actual("small", Usage{Output: 1000}))
 		again := h.Settle(ctx, Nothing())
 		if first.Result != Overran || again.Result != Overran || again.Charged != 2_000_000 {
 			t.Fatalf("first %+v, repeat %+v, want both overran with charge 2000000", first, again)
@@ -311,13 +311,19 @@ func TestSettle(t *testing.T) {
 		}
 	})
 	t.Run("overrun charges the excess and reports it", func(t *testing.T) {
-		got, rec := settled(t, Actual(Usage{Output: 1000}))
+		got, rec := settled(t, Actual("small", Usage{Output: 1000}))
 		if rec.Result != Overran || rec.Charged != 2_000_000 || got != 2_000_000 {
 			t.Fatalf("counter %d, receipt %+v, want 2000000 overran", got, rec)
 		}
 	})
 	t.Run("usage that overflows keeps the reservation", func(t *testing.T) {
-		got, rec := settled(t, Actual(Usage{Output: 1 << 62}))
+		got, rec := settled(t, Actual("small", Usage{Output: 1 << 62}))
+		if rec.Result != Settled || rec.Usage != nil || rec.Charged != freeAmount || got != freeAmount {
+			t.Fatalf("counter %d, receipt %+v, want the reservation %d charged and no usage", got, rec, freeAmount)
+		}
+	})
+	t.Run("usage at a model the hold did not reserve for keeps the reservation", func(t *testing.T) {
+		got, rec := settled(t, Actual("big", Usage{Output: 1}))
 		if rec.Result != Settled || rec.Usage != nil || rec.Charged != freeAmount || got != freeAmount {
 			t.Fatalf("counter %d, receipt %+v, want the reservation %d charged and no usage", got, rec, freeAmount)
 		}
@@ -383,10 +389,10 @@ func TestSetTier(t *testing.T) {
 	})
 	t.Run("admission uses the pushed tier", func(t *testing.T) {
 		acct := account(t, "riven")
-		large := Demand{Model: "small", InputTokens: 5000}
+		large := one("small", 5000)
 		_, err := b.Admit(ctx, acct, large)
 		wantRefusal(t, err, ExceedsPeriod)
-		_, err = b.Admit(ctx, acct, Demand{Model: "big"})
+		_, err = b.Admit(ctx, acct, one("big", 0))
 		wantRefusal(t, err, ModelNotInTier)
 
 		if _, err := b.SetTier(ctx, acct, TierPush{"pro", 1}); err != nil {
@@ -395,7 +401,7 @@ func TestSetTier(t *testing.T) {
 		if h := mustAdmit(t, b, acct, large); h.MaxOutputTokens() != 500 {
 			t.Fatalf("max output %d, want pro's default 500", h.MaxOutputTokens())
 		}
-		mustAdmit(t, b, acct, Demand{Model: "big"})
+		mustAdmit(t, b, acct, one("big", 0))
 		if got := counter(t, rdb, docKey(acct, today)); got != 5000*1000+500*2000+500*20_000 {
 			t.Fatalf("day counter %d, want both pro reservations", got)
 		}
@@ -442,7 +448,7 @@ func TestSettle_AcrossMidnightUsesTheAdmissionPeriod(t *testing.T) {
 
 	h := mustAdmit(t, b, acct, small)
 	clock.set(nextMonth.Add(5 * time.Second))
-	if rec := h.Settle(ctx, Actual(Usage{Output: 7})); rec.Result != Settled || !rec.Month.Equal(monthStart) {
+	if rec := h.Settle(ctx, Actual("small", Usage{Output: 7})); rec.Result != Settled || !rec.Month.Equal(monthStart) {
 		t.Fatalf("receipt %+v, want settled to November", rec)
 	}
 	for _, key := range []string{"d:" + nextMonth.AddDate(0, 0, -1).Format(time.DateOnly), thisMonth} {
@@ -522,7 +528,7 @@ func TestSettle_RetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
 	h := mustAdmit(t, b, acct, small)
 	h.b = New(Config{Redis: flaky, Policy: b.policy, Now: b.now})
 
-	rec := h.Settle(ctx, Actual(Usage{Output: 1000}))
+	rec := h.Settle(ctx, Actual("small", Usage{Output: 1000}))
 	if evals.Load() != 2 {
 		t.Fatalf("settle ran %d times in Redis, want the lost attempt and one retry", evals.Load())
 	}
@@ -574,7 +580,7 @@ func TestSettle_DriverRetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
 	}
 
 	armed.Store(true)
-	rec := h.Settle(ctx, Actual(Usage{Output: 10}))
+	rec := h.Settle(ctx, Actual("small", Usage{Output: 10}))
 	if !dropped.Load() {
 		t.Fatal("the reply was never dropped, so the test proved nothing")
 	}

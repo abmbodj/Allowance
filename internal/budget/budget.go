@@ -96,8 +96,9 @@ type Hold struct {
 	month    time.Time
 	tier     string
 	reserved Nanos
-	price    price
-	maxOut   int64
+	// prices are those of the Demand's targets, the only models the hold can be charged at.
+	prices map[string]price
+	maxOut int64
 }
 
 // MaxOutputTokens is the per-choice output limit the upstream request must carry.
@@ -127,7 +128,10 @@ func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, erro
 		dayKey:   acct.key("d:" + now.Format(time.DateOnly)),
 		monthKey: acct.key("m:" + now.Format("2006-01")),
 		month:    time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC),
-		price:    b.policy.prices[d.Model],
+		prices:   map[string]price{},
+	}
+	for _, t := range d.Targets {
+		h.prices[t.Model] = b.policy.prices[t.Model]
 	}
 	h.key = acct.key("h:" + h.id)
 	keys := []string{acct.key("tier"), acct.key("rate"), h.dayKey, h.monthKey, h.key}
@@ -176,6 +180,7 @@ func (b *Budget) Admit(ctx context.Context, acct Account, d Demand) (*Hold, erro
 // Charge is what a settled hold costs. The zero Charge keeps the full reservation.
 type Charge struct {
 	kind  chargeKind
+	model string
 	usage Usage
 }
 
@@ -187,8 +192,9 @@ const (
 	chargeActual
 )
 
-// Actual charges the cost of the usage the provider reported.
-func Actual(u Usage) Charge { return Charge{chargeActual, u} }
+// Actual charges usage at the price of the model that served it. Settle keeps the
+// reservation, and logs an error, when model is not one the hold reserved for.
+func Actual(model string, u Usage) Charge { return Charge{chargeActual, model, u} }
 
 // Nothing refunds the whole reservation.
 func Nothing() Charge { return Charge{kind: chargeNothing} }
@@ -244,10 +250,15 @@ func (h *Hold) Settle(ctx context.Context, c Charge) Receipt {
 		actual = 0
 	case chargeActual:
 		u := c.usage
-		if cost, ok := h.price.cost(u); ok {
-			rec.Usage, rec.Cost, actual = &u, cost, cost
-		} else {
+		pr, reserved := h.prices[c.model]
+		cost, ok := pr.cost(u)
+		switch {
+		case !reserved:
+			slog.Error("budget: usage is for a model the hold did not reserve for, so the reservation is kept", "hold", h.id, "model", c.model, "usage", u)
+		case !ok:
 			slog.Error("budget: reported usage costs more than 2^53 nano-dollars, so the reservation is kept", "hold", h.id, "usage", u)
+		default:
+			rec.Usage, rec.Cost, actual = &u, cost, cost
 		}
 	}
 	var res []any

@@ -57,16 +57,17 @@ type Chat struct {
 // HideUsage reports whether the client must not see the usage chunk the gateway forces.
 func (c *Chat) HideUsage() bool { return c.Stream && !c.IncludeUsage }
 
-// Demand is the request's worst case. The input bound holds because byte-level BPE spends at
-// least one byte per token, so only images and the provider's per-segment and per-request
-// framing can cost more tokens than the bytes that spell them.
-func (c *Chat) Demand(b budget.InputBounds) budget.Demand {
-	return budget.Demand{
-		Model:           c.Model,
-		InputTokens:     c.bodyBytes - c.imageBytes + c.images*b.ImageTokens + c.segments*b.SegmentTokens + b.BaseTokens,
-		MaxOutputTokens: c.maxOut,
-		N:               c.n,
-	}
+// InputTokens bounds the request's input tokens under one model's bounds. The bound holds
+// because byte-level BPE spends at least one byte per token, so only images and the
+// provider's per-segment and per-request framing can cost more tokens than the bytes that
+// spell them.
+func (c *Chat) InputTokens(b budget.InputBounds) int64 {
+	return c.bodyBytes - c.imageBytes + c.images*b.ImageTokens + c.segments*b.SegmentTokens + b.BaseTokens
+}
+
+// Demand is the request's worst case on the targets that may serve it.
+func (c *Chat) Demand(targets []budget.TargetDemand) budget.Demand {
+	return budget.Demand{Route: c.Model, Targets: targets, MaxOutputTokens: c.maxOut, N: c.n}
 }
 
 // Rewrite returns the upstream body: max_completion_tokens set to maxOut in place of either

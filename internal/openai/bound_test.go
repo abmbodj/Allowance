@@ -238,7 +238,7 @@ func TestInputBound_NeverBelowTokenizer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("request %d: %v\n%s", i, err, body.Bytes())
 		}
-		bound, actual := chat.Demand(bounds).InputTokens, trueTokens(count, req, images)
+		bound, actual := chat.InputTokens(bounds), trueTokens(count, req, images)
 		if actual > bound {
 			t.Fatalf("request %d: %d tokens above the bound of %d\n%s", i, actual, bound, body.Bytes())
 		}
