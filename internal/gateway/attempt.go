@@ -159,12 +159,16 @@ targets:
 				s.status, s.out, s.err = errNoResponse.status, outcomeUpstreamNoResponse, err
 				return s
 			}
-			timer.Stop()
 			if resp != nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+				// The attempt's timer still runs, so an error body that stalls ends with it.
+				body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+				if err != nil {
+					body = nil
+				}
 				resp.Body.Close()
 				last.call, last.status, last.header, last.body = pl.call, resp.StatusCode, resp.Header, body
 			}
+			timer.Stop()
 			switch classify(wrote, resp, err) {
 			case final:
 				return g.relayError(w, s, last.call, last.status, last.header, last.body)

@@ -609,6 +609,7 @@ Timeouts, all in one place (`Resilience` defaults):
 | Request written -> headers, streams and Anthropic/Gemini (always streamed upstream) | 30s | attempt: `noResponse`, Reserved |
 | Request written -> headers, OpenAI non-stream | 5m | attempt: `noResponse`, Reserved |
 | Between body reads after commit | 60s | request: `upstream_truncated`, Reserved |
+| Error body after non-2xx headers | the rest of the header timeout | attempt: classified by its status, the body dropped |
 | New attempts allowed | 20s since the first | loop: exhausted |
 | Whole request | 15m (`requestLifetime`, unchanged; `DefaultHoldTTL` still covers it) | request |
 

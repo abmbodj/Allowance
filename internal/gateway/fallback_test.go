@@ -1,6 +1,7 @@
 package gateway_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -178,4 +179,35 @@ func TestFallback_ClientErrorIsFinal(t *testing.T) {
 		t.Fatal("a client error fell back")
 	}
 	waitCounter(t, rdb, user, 0)
+}
+
+func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	release := make(chan struct{})
+	stall := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"error":`))
+		http.NewResponseController(w).Flush()
+		<-release
+	}}
+	backup := newUsageUpstream()
+	cfg := fallbackConfig(t, serve(t, stall).URL, serve(t, backup).URL, rdb)
+	cfg.Resilience.StreamHeaderTimeout = 200 * time.Millisecond
+	gw := serve(t, gateway.New(cfg))
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	resp := post(t, ctx, gw, fallbackStream, newUser(t))
+	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, read error %v, want the backup's 200", resp.StatusCode, err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %v, want the 200ms header timeout to end the stalled error body", took)
+	}
+	if body := <-backup.bodies; body["model"] != "mini-b" {
+		t.Fatalf("backup got model %v", body["model"])
+	}
 }
