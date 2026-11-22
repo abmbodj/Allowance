@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -46,6 +49,28 @@ func fallbackConfig(t *testing.T, primary, backup string, rdb *redis.Client) gat
 	return cfg
 }
 
+// counting counts the requests h receives.
+type counting struct {
+	calls atomic.Int32
+	h     http.HandlerFunc
+}
+
+func (c *counting) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.calls.Add(1)
+	c.h(w, r)
+}
+
+func status(code int, header ...string) *counting {
+	return &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		for i := 0; i < len(header); i += 2 {
+			w.Header().Set(header[i], header[i+1])
+		}
+		w.WriteHeader(code)
+		fmt.Fprintf(w, `{"error":{"message":"status %d","type":"server_error","code":"x"}}`, code)
+	}}
+}
+
 const fallbackStream = `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}`
 
 // fallbackReservation is mini-b's worst case, the dearer of the two targets.
@@ -75,4 +100,82 @@ func TestRoute_ReservesTheDearestTargetsWorstCase(t *testing.T) {
 	}
 	// A truncated stream keeps the whole reservation, which shows what the hold reserved.
 	waitCounter(t, rdb, user, fallbackReservation)
+}
+
+func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		primary      *counting
+		primaryCalls int32
+		requests     int
+	}{
+		{"5xx takes the fallback at once", status(503), 2, 2},
+		{"401 means the gateway's key is bad there", status(401), 2, 2},
+		{"429 takes the fallback at once", status(429, "Retry-After", "30"), 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb := newRedis(t, redisURL(t))
+			backup := newUsageUpstream()
+			gw := serve(t, gateway.New(fallbackConfig(t, serve(t, tc.primary).URL, serve(t, backup).URL, rdb)))
+			user := newUser(t)
+			for range tc.requests {
+				resp := post(t, t.Context(), gw, fallbackStream, user)
+				if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("status %d, read error %v", resp.StatusCode, err)
+				}
+				if body := <-backup.bodies; body["model"] != "mini-b" {
+					t.Fatalf("backup got model %v, want its own model id", body["model"])
+				}
+			}
+			if got := tc.primary.calls.Load(); got != tc.primaryCalls {
+				t.Fatalf("primary got %d attempts, want %d", got, tc.primaryCalls)
+			}
+			// usageEvent's 20 input, 100 cached and 30 output tokens at mini-b's prices.
+			waitCounter(t, rdb, user, int64(tc.requests)*(20*3000+100*1000+30*4000))
+		})
+	}
+}
+
+func TestFallback_UnansweredAttemptIsChargedAndNeverRetried(t *testing.T) {
+	logs := captureLogs(t)
+	rdb := newRedis(t, redisURL(t))
+	release := make(chan struct{})
+	hang := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-release
+	}}
+	backup := status(200)
+	cfg := fallbackConfig(t, serve(t, hang).URL, serve(t, backup).URL, rdb)
+	t.Cleanup(func() { close(release) })
+	cfg.Resilience.StreamHeaderTimeout = 200 * time.Millisecond
+	gw := serve(t, gateway.New(cfg))
+	user := newUser(t)
+
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if resp.StatusCode != http.StatusGatewayTimeout || decodeError(t, resp).Error.Code != "upstream_no_response" {
+		t.Fatalf("status %d, want 504 upstream_no_response", resp.StatusCode)
+	}
+	if hang.calls.Load() != 1 || backup.calls.Load() != 0 {
+		t.Fatalf("primary got %d and backup %d attempts, want one possibly billed attempt only", hang.calls.Load(), backup.calls.Load())
+	}
+	if attrs, _ := logs.completion(t); attrs["outcome"] != "upstream_no_response" || attrs["charge"] != "reserved" {
+		t.Fatalf("logged outcome=%q charge=%q", attrs["outcome"], attrs["charge"])
+	}
+	waitCounter(t, rdb, user, fallbackReservation)
+}
+
+func TestFallback_ClientErrorIsFinal(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	primary, backup := status(400), status(200)
+	gw := serve(t, gateway.New(fallbackConfig(t, serve(t, primary).URL, serve(t, backup).URL, rdb)))
+	user := newUser(t)
+
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "status 400") {
+		t.Fatalf("status %d body %s, want the primary's 400 relayed", resp.StatusCode, body)
+	}
+	if backup.calls.Load() != 0 {
+		t.Fatal("a client error fell back")
+	}
+	waitCounter(t, rdb, user, 0)
 }

@@ -16,15 +16,19 @@ import (
 	"github.com/abmbodj/allowance/internal/openai"
 )
 
-// settlement is the design's table: usage seen is charged as reported; no upstream response
-// or a non-2xx status is charged nothing; anything else keeps the reservation.
-func settlement(model string, status int, out outcome, dec openai.Decoder) (budget.Charge, string) {
-	if dec != nil {
-		if u, ok := dec.Usage(); ok {
-			return budget.Actual(model, u), "actual"
+// settlement is the design's table: usage seen is charged at the served model's price; an
+// unanswered attempt keeps the reservation; no attempt reaching a provider, or a non-2xx
+// status, is charged nothing; anything else keeps the reservation.
+func settlement(s served) (budget.Charge, string) {
+	if s.decoder != nil {
+		if u, ok := s.decoder.Usage(); ok {
+			return budget.Actual(s.target.Model, u), "actual"
 		}
 	}
-	if out == outcomeUpstreamUnavailable || status < 200 || status > 299 {
+	if s.out == outcomeUpstreamNoResponse {
+		return budget.Reserved(), "reserved"
+	}
+	if s.out == outcomeUpstreamUnavailable || s.status < 200 || s.status > 299 {
 		return budget.Nothing(), "nothing"
 	}
 	return budget.Reserved(), "reserved"

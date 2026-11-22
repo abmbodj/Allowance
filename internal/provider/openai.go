@@ -46,3 +46,5 @@ func (c openAICall) NewDecoder() openai.Decoder {
 }
 
 func (c openAICall) Header(upstream http.Header) http.Header { return upstream }
+
+func (c openAICall) ErrorBody(_ int, body []byte) []byte { return body }

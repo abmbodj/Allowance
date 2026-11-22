@@ -476,6 +476,7 @@ type served struct {
 	err      error
 	// committedToClient is true once any response byte reached the client, which only
 	// streams do before End. A truncated non-stream answer can still get a clean 502.
+	// It lands with the first translated adapter (PR 7); OpenAI relays bytes as they come.
 	committedToClient bool
 }
 
@@ -503,7 +504,7 @@ func classify(wrote bool, resp *http.Response, err error) class { panic("not imp
 func retryAfter(h http.Header, now time.Time) time.Duration { panic("not implemented") }
 
 // backoff is full jitter: rand in [0, min(1s, 100ms * 2^try)).
-func backoff(try int, rnd *rand.Rand) time.Duration { panic("not implemented") }
+func backoff(try int) time.Duration { panic("not implemented") }
 
 // settlement extends M3's table with the served model.
 func settlement(s served) (budget.Charge, string) { panic("not implemented") }
@@ -592,7 +593,7 @@ serve(w, r, plan, maxOut):
         sleep(wait) or return client_gone if r.Context() ends
   exhausted:
     if allOpen: 503 providers_unavailable, Retry-After = min over plan of br.Until()-now; attempts = 0
-    else if last.status > 0: relay last provider error status as OpenAI error (502 for 5xx, 429 for 429)
+    else if last.status > 0: relay last provider error status and body through call.ErrorBody (M3 passes 5xx through, and its tests pin that)
     else: 502 upstream_unavailable (errUpstream, as M3)
     return served{out: upstream_unavailable or ok-with-non-2xx}     // Nothing: every attempt proven unbilled
 ```
@@ -630,7 +631,7 @@ Every label is bounded by the policy or a fixed enum. `provider` is an endpoint 
 | `allowance_upstream_ttfb_seconds{provider,model,stream}` | `provider` added. Measured on the committed attempt only. |
 | tokens, cost, charged | `model` is the served model, so cost is at the price actually billed. |
 
-Ledger, migration `0002_routes.sql`:
+PR 4 ships `0002_no_response.sql`, which adds `upstream_no_response` to the outcome check so the loop's rows are accepted. Ledger, migration `0003_routes.sql`:
 
 ```sql
 alter table allowance.requests
@@ -640,9 +641,6 @@ alter table allowance.requests
   add column target_index smallint not null default 0 check (target_index between 0 and 3);
 update allowance.requests set route = model, provider = 'openai' where route is null;
 alter table allowance.requests alter column route set not null, alter column provider set not null;
-alter table allowance.requests drop constraint requests_outcome_check,
-  add constraint requests_outcome_check check (outcome in
-    ('ok','client_gone','upstream_unavailable','upstream_truncated','upstream_no_response'));
 ```
 
 `Row` gains `Route`, `Provider`, `Attempts`, `TargetIndex`. `model` keeps its meaning of "the model whose price this row is charged at", which M4's queries already assume. One row per request still, keyed by the hold id, so `on conflict do nothing` stays the idempotency rule. The row records only the one billable attempt. Unbilled attempts show up in `attempts` and in `allowance_attempts_total`.
@@ -674,8 +672,8 @@ Each PR passes CI alone (gofmt, vet, `go test -race`), changes behavior in one d
 1. **budget: routes and multi-target reservations** (~350). `provider:` and `routes:` in the policy, `Route`, `Providers`, `Demand.Targets`, max-over-targets quote, `Actual(model, u)`, the hold's per-model prices. Differential test: settle at every target's worst case stays `<= reserved`. The gateway builds a one-target Demand, so behavior does not change.
 2. **breaker package** (~220). Pure, injected clock. Tests cover the threshold, a probe's single-flight, cooldown doubling, Block, and stale tickets.
 3. **provider package with the OpenAI adapter; gateway relays through Decoder** (~300). `Config.Providers` replaces `UpstreamBaseURL`/`UpstreamKey`, `main` reads the env, and `forward` becomes `relay`. Still one attempt, so behavior does not change. Existing gateway tests pass with an edited config literal.
-4. **attempt loop** (~400). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
-5. **ledger and metrics for routes** (~250). Migration 0002, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
+4. **attempt loop** (~400, built as three PRs: plan and reservation, the loop with `upstream_no_response` and migration 0002, then breakers and the kill-primary test). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
+5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
 6. **openai.Prompt, ChunkWriter, Aggregate** (~300). Typed prompt decoding and the shared OpenAI chunk encoder and aggregator, tested against the existing mock's OpenAI stream.
 7. **Anthropic adapter and mock** (~400). Prepare (allowlist and translation), the SSE decoder, usage mapping, and the mock's `/v1/messages`. Table tests for every ineligible feature.
 8. **Gemini adapter and mock** (~380). The same shape.
