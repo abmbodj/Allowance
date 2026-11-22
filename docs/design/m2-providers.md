@@ -565,7 +565,7 @@ serve(w, r, plan, maxOut):
       resp, err := client.Do(req)                                   // wrote set by httptrace
       switch classify(wrote, resp, err):
       case committed:
-        ticket.Report(Success)
+        if ticket.Probe(): ticket.Report(Success)                   // a probe is reported at headers; see note
         hdr := p.call.Header(resp.Header); hdr.Set("X-Allowance-Provider", ...); hdr.Set("X-Allowance-Model", ...)
         //  ---- COMMIT POINT: 2xx headers received from the provider. ----
         //  From here this attempt is the request's only billable attempt. No retry, no
@@ -573,7 +573,7 @@ serve(w, r, plan, maxOut):
         //  line goes to the client now. For a non-stream translated response, nothing goes
         //  to the client until Aggregate's End, so a broken body still gets a clean 502.
         s := relay(w, r, resp, p.call.NewDecoder(), t)              // M3's forward loop, with idle timer
-        if s.out == truncated: br.Failure()             // ticket already reported; see note
+        report the ticket: Failure if truncated, else Success; a probe's truncation is br.Failure()
         return s with target, idx, attempts
       case final:                                                   // 400, 404, 413, 422: client's problem
         ticket.Report(Neutral)
@@ -629,7 +629,7 @@ Timeouts, all in one place (`Resilience` defaults):
 
 The transport's global `ResponseHeaderTimeout` goes away. The per-attempt timer replaces it, because the right value depends on the call.
 
-Note on the ticket after commit: `Report` runs once, at headers, with Success. A truncation after commit is a separate signal: `relay` calls `br.Failure()`, a second, ticketless method that only counts in Closed. That way a provider dying mid-stream can still open the breaker.
+Note on the ticket after commit: 2xx headers alone do not prove a healthy provider, and a Success at headers would reset the failure count, so a provider that always dies mid-stream would never open its breaker. A committed ticket is therefore reported when the relay ends: Success for a body read to its end, even for a departed client, and Failure for a truncation. A probe is the exception. It holds every other attempt off the endpoint until it is reported, so it reports Success at headers, and a truncation after that calls `br.Failure()`, the ticketless method that only counts in Closed.
 
 ---
 

@@ -270,6 +270,38 @@ func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {
 	}
 }
 
+// A provider that sends 2xx headers and then always dies mid-stream is failing, however
+// healthy its headers look, so it trips its breaker and traffic moves to the backup.
+func TestFallback_StreamsThatAlwaysBreakOpenTheBreaker(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	truncate := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	}}
+	backup := newUsageUpstream()
+	cfg := fallbackConfig(t, serve(t, truncate).URL, serve(t, backup).URL, rdb)
+	cfg.Resilience.Breaker.Failures = 3
+	gw := serve(t, gateway.New(cfg))
+	user := newUser(t)
+
+	for i := range 3 {
+		resp := post(t, t.Context(), gw, fallbackStream, user)
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatalf("request %d read a truncated stream without an error", i)
+		}
+	}
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Allowance-Provider") != "openai-b" {
+		t.Fatalf("status %d from %q, read error %v, want the backup to serve once the primary's breaker opened", resp.StatusCode, resp.Header.Get("X-Allowance-Provider"), err)
+	}
+	if got := truncate.calls.Load(); got != 3 {
+		t.Fatalf("primary got %d attempts, want 3 before its breaker opened", got)
+	}
+}
+
 // A 429 blocks the endpoint for everyone only when it says the endpoint is throttled. A
 // 429 about one request, such as one too large for the tokens-per-minute limit, is that
 // request's answer alone.

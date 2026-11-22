@@ -186,7 +186,10 @@ targets:
 			}
 			switch c {
 			case committed:
-				ticket.Report(breaker.Success)
+				if ticket.Probe() {
+					// A probe holds every other attempt off the endpoint until it is reported.
+					ticket.Report(breaker.Success)
+				}
 				defer resp.Body.Close()
 				defer timer.Stop()
 				copyResponseHeaders(w.Header(), pl.call.Header(resp.Header))
@@ -199,8 +202,15 @@ targets:
 				w.WriteHeader(resp.StatusCode)
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
 				s.out, s.err = relay(w, r, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
-				if s.out == outcomeUpstreamTruncated {
+				// Headers alone do not show a healthy provider: a body cut short is a failure,
+				// and one read to its end, even for a departed client, is a success.
+				switch {
+				case s.out != outcomeUpstreamTruncated:
+					ticket.Report(breaker.Success)
+				case ticket.Probe():
 					br.Failure()
+				default:
+					ticket.Report(breaker.Failure)
 				}
 				return s
 			case noResponse:
