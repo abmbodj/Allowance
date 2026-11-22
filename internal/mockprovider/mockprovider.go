@@ -14,6 +14,9 @@ type Config struct {
 	TTFB       time.Duration
 	Chunks     int
 	ChunkDelay time.Duration
+	// CacheRead and CacheWrite are prompt tokens the Anthropic route reports as cache reads
+	// and writes, capped by the prompt.
+	CacheRead, CacheWrite int
 }
 
 type chatRequest struct {
@@ -82,6 +85,9 @@ func New(cfg Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		chatCompletions(cfg, w, r)
+	})
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		messages(cfg, w, r)
 	})
 	return mux
 }
