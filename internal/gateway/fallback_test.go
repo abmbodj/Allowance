@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -406,6 +407,10 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	waitCounter(t, rdb, user, 0)
 }
 
+// requestID finds a request's id in its prompt, where it travels as req:<id> because the
+// translated providers drop the user field.
+var requestID = regexp.MustCompile(`req:([A-Za-z0-9-]+)`)
+
 // reads records the request ids that reached a mock's handler. A provider that read a
 // request may have billed it.
 type reads struct {
@@ -418,10 +423,12 @@ func newReads(h http.Handler) *reads { return &reads{ids: map[string]int{}, h: h
 
 func (s *reads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
-	var body struct{ User string }
-	json.Unmarshal(raw, &body)
+	var id string
+	if m := requestID.FindSubmatch(raw); m != nil {
+		id = string(m[1])
+	}
 	s.mu.Lock()
-	s.ids[body.User]++
+	s.ids[id]++
 	s.mu.Unlock()
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	s.h.ServeHTTP(w, r)
@@ -433,9 +440,220 @@ func (s *reads) counts() map[string]int {
 	return maps.Clone(s.ids)
 }
 
+// readOnce fails the test when a request id reached the mocks more than once in all. Once
+// a provider read a request it may have billed it, so no other attempt may follow.
+func readOnce(t *testing.T, mocks map[string]*reads) {
+	t.Helper()
+	by := map[string]map[string]int{}
+	for name, m := range mocks {
+		for id, n := range m.counts() {
+			if by[id] == nil {
+				by[id] = map[string]int{}
+			}
+			by[id][name] = n
+		}
+	}
+	for id, at := range by {
+		var n int
+		for _, k := range at {
+			n += k
+		}
+		if n > 1 {
+			t.Errorf("request %s was read %v, want once at most", id, at)
+		}
+	}
+}
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// dials counts the requests the gateway's transport sends to each host.
+type dials struct {
+	mu sync.Mutex
+	n  map[string]int64
+}
+
+func countDials(gw *gateway.Gateway) *dials {
+	d := &dials{n: map[string]int64{}}
+	gateway.WrapTransport(gw, func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			d.mu.Lock()
+			d.n[r.URL.Host]++
+			d.mu.Unlock()
+			return rt.RoundTrip(r)
+		})
+	})
+	return d
+}
+
+func (d *dials) to(srv *httptest.Server) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n[strings.TrimPrefix(srv.URL, "http://")]
+}
+
+type result struct {
+	start, end time.Time
+	status     int
+	err        error
+}
+
+func (r result) ok() bool { return r.err == nil && r.status == http.StatusOK }
+
+// load runs workers that each send requests as their own end user until run has elapsed.
+// With mixed set, every other request is buffered rather than streamed. It returns the
+// users and a wait that blocks until the workers stop and returns every result.
+func load(srv, prefix string, workers int, run time.Duration, mixed bool) ([]string, func() []result) {
+	var (
+		mu      sync.Mutex
+		results []result
+		users   []string
+		wg      sync.WaitGroup
+	)
+	begin := time.Now()
+	for i := range workers {
+		user := fmt.Sprintf("%s-%d-%d", prefix, i, begin.UnixNano())
+		users = append(users, user)
+		wg.Go(func() {
+			for n := 0; time.Since(begin) < run; n++ {
+				r := result{start: time.Now()}
+				body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"req:%s-%d"}],"stream":%v}`, user, n, !mixed || n%2 == 0)
+				req, _ := http.NewRequest(http.MethodPost, srv+"/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+appKey)
+				req.Header.Set("X-End-User-ID", user)
+				resp, err := http.DefaultClient.Do(req)
+				if r.err = err; err == nil {
+					r.status = resp.StatusCode
+					_, r.err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+				}
+				r.end = time.Now()
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
+			}
+		})
+	}
+	return users, func() []result {
+		wg.Wait()
+		return results
+	}
+}
+
+// target is a route target as the ledger records it, with its prices in nano-dollars per
+// token: input, cached input, cache write and output.
+type target struct {
+	model, provider string
+	prices          [4]int64
+}
+
+// checkLedger drains the gateway and the ledger, then checks the rows of the users'
+// requests: one per request, none charged above its reservation or left unsettled, each
+// naming the route, a target at its position and one or two attempts per target, every
+// actual charge priced at the served model, and the ledger equal to each user's Redis day
+// counter. It returns the rows charged actual usage per model.
+func checkLedger(t *testing.T, gw *gateway.Gateway, w *ledger.Writer, dbURL string, rdb *redis.Client, users []string, requests int, route []target) map[string]int {
+	t.Helper()
+	ctx := context.Background()
+	if err := gw.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := w.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var rows, over, overran int
+	if err := conn.QueryRow(ctx, `select count(*), count(*) filter (where charged_nanos > reserved_nanos), count(*) filter (where settle <> 'settled')
+from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &overran); err != nil {
+		t.Fatal(err)
+	}
+	if rows != requests || over != 0 || overran != 0 {
+		t.Fatalf("%d ledger rows for %d requests, %d charged above their reservation, %d not settled cleanly", rows, requests, over, overran)
+	}
+	var models, providers []string
+	var positions []int32
+	prices := map[string][4]int64{}
+	for i, tg := range route {
+		models, providers, positions = append(models, tg.model), append(providers, tg.provider), append(positions, int32(i))
+		prices[tg.model] = tg.prices
+	}
+	var misrouted int
+	if err := conn.QueryRow(ctx, `select count(*) from allowance.requests where end_user = any($1) and (route <> 'gpt-5.4-mini'
+  or (model, provider, target_index) not in (select * from unnest($2::text[], $3::text[], $4::int[])) or attempts not between 1 and $5)`,
+		users, models, providers, positions, 2*len(route)).Scan(&misrouted); err != nil {
+		t.Fatal(err)
+	}
+	if misrouted != 0 {
+		t.Errorf("%d ledger rows do not name the route, the served target and its position, or 1 to %d attempts", misrouted, 2*len(route))
+	}
+	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, charged_nanos
+from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := map[string]int{}
+	for actual.Next() {
+		var model string
+		var u [4]int64
+		var charged int64
+		if err := actual.Scan(&model, &u[0], &u[1], &u[2], &u[3], &charged); err != nil {
+			t.Fatal(err)
+		}
+		p, known := prices[model]
+		if want := u[0]*p[0] + u[1]*p[1] + u[2]*p[2] + u[3]*p[3]; !known || charged != want {
+			t.Errorf("row served by %s with usage %v charged %d, want %d at its own price", model, u, charged, want)
+		}
+		served[model]++
+	}
+	if err := actual.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range users {
+		var charged int64
+		if err := conn.QueryRow(ctx, `select coalesce(sum(charged_nanos), 0) from allowance.requests where end_user = $1`, user).Scan(&charged); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := dayCounter(t, rdb, "riven", map[string]string{"X-End-User-ID": user}); got != charged {
+			t.Errorf("user %s: Redis day counter %d, ledger charged %d", user, got, charged)
+		}
+	}
+	return served
+}
+
+// killBound is the most attempts a provider can take after it dies. Until its breaker
+// opens, each request makes at most a dial and its quick retry, and at most one request per
+// worker is out when the count reaches the threshold. Each worker's attempt in flight at the
+// kill also counts after it. The 10s cooldown sends no probe before a run ends.
+func killBound(failures, workers int) float64 { return float64(2*(failures+workers) + workers) }
+
+// checkKilled checks that a provider killed mid-run took at most killBound attempts after
+// the kill, that the transport's dials match the attempts the metric counts, that its
+// breaker opened once, and that most requests after the kill skipped it.
+func checkKilled(t *testing.T, reg *prometheus.Registry, name string, dialed int64, beforeKill float64, failures, workers, afterKill int) {
+	t.Helper()
+	total := attempted(t, reg, name)
+	if total != float64(dialed) {
+		t.Errorf("allowance_attempts_total counts %v %s attempts, the transport saw %d", total, name, dialed)
+	}
+	if got, bound := total-beforeKill, killBound(failures, workers); got > bound {
+		t.Errorf("%v %s attempts after its kill, want at most %v: the breaker never stopped them", got, name, bound)
+	} else {
+		t.Logf("%v %s attempts after its kill, bound %v", got, name, bound)
+	}
+	if opened, _ := sample(t, reg, "allowance_breaker_transitions_total", map[string]string{"provider": name, "to": "open"}); opened != 1 {
+		t.Errorf("the %s breaker opened %v times, want once", name, opened)
+	}
+	if skipped, _ := sample(t, reg, "allowance_attempts_total", map[string]string{"provider": name, "result": "skipped_open"}); skipped < float64(afterKill)/2 {
+		t.Errorf("%v requests skipped the open %s, want most of the %d after its kill", skipped, name, afterKill)
+	}
+}
 
 // TestFallback_KillPrimary kills the primary mid-run, as a dead process looks: in-flight
 // streams break and new dials are refused. Requests keep succeeding through the backup,
@@ -462,80 +680,35 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	cfg.Ledger = w
 	gw := gateway.New(cfg)
-	var primaryDials atomic.Int64
-	primaryHost := strings.TrimPrefix(primary.URL, "http://")
-	gateway.WrapTransport(gw, func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == primaryHost {
-				primaryDials.Add(1)
-			}
-			return rt.RoundTrip(r)
-		})
-	})
+	dialed := countDials(gw)
 	srv := serve(t, gw)
 
-	type result struct {
-		start, end time.Time
-		status     int
-		err        error
-	}
 	const workers, run, killAt = 16, 2 * time.Second, 700 * time.Millisecond
-	var (
-		mu      sync.Mutex
-		results []result
-		users   []string
-		wg      sync.WaitGroup
-	)
-	begin := time.Now()
-	for i := range workers {
-		user := fmt.Sprintf("kill-%d-%d", i, begin.UnixNano())
-		users = append(users, user)
-		wg.Go(func() {
-			for n := 0; time.Since(begin) < run; n++ {
-				r := result{start: time.Now()}
-				body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true,"user":"%s-%d"}`, user, n)
-				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
-				req.Header.Set("Authorization", "Bearer "+appKey)
-				req.Header.Set("X-End-User-ID", user)
-				resp, err := http.DefaultClient.Do(req)
-				if r.err = err; err == nil {
-					r.status = resp.StatusCode
-					_, r.err = io.ReadAll(resp.Body)
-					resp.Body.Close()
-				}
-				r.end = time.Now()
-				mu.Lock()
-				results = append(results, r)
-				mu.Unlock()
-			}
-		})
-	}
+	users, wait := load(srv.URL, "kill", workers, run, false)
 	time.Sleep(killAt)
 	killed := time.Now()
 	beforeKill := attempted(t, reg, "openai")
 	primary.CloseClientConnections()
 	primary.Close()
-	wg.Wait()
+	results := wait()
 
 	// A stale pooled connection can still take a write right at the kill, so requests
 	// count as after it once the client side has seen the connections close.
 	after := killed.Add(50 * time.Millisecond)
-	var ok, total, afterKill, inFlight int
+	var ok, afterKill, inFlight int
 	for _, r := range results {
-		total++
-		good := r.err == nil && r.status == http.StatusOK
-		if good {
+		if r.ok() {
 			ok++
 		}
 		switch {
 		case r.start.After(after):
 			afterKill++
-			if !good {
+			if !r.ok() {
 				t.Errorf("request started %v after the kill: status %d, err %v", r.start.Sub(killed), r.status, r.err)
 			}
 		case r.end.After(killed):
 			inFlight++
-			if !good && r.err == nil && r.status != http.StatusGatewayTimeout {
+			if !r.ok() && r.err == nil && r.status != http.StatusGatewayTimeout {
 				t.Errorf("request in flight at the kill: status %d, want ok, a broken stream or 504", r.status)
 			}
 		}
@@ -543,101 +716,16 @@ func TestFallback_KillPrimary(t *testing.T) {
 	if afterKill == 0 {
 		t.Fatal("no request started after the kill")
 	}
-	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", total, afterKill, inFlight, 100*float64(ok)/float64(total))
+	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", len(results), afterKill, inFlight, 100*float64(ok)/float64(len(results)))
 
-	// Once a provider read a request, it may have billed it, so no other attempt follows.
-	primaryIDs, backupIDs := primaryReads.counts(), backupReads.counts()
-	for id, n := range primaryIDs {
-		if n > 1 || backupIDs[id] > 0 {
-			t.Errorf("request %s reached the primary %d times and the backup %d times after the primary read it", id, n, backupIDs[id])
-		}
-	}
-	for id, n := range backupIDs {
-		if n > 1 {
-			t.Errorf("request %s reached the backup %d times", id, n)
-		}
-	}
-	if got, dials := attempted(t, reg, "openai"), primaryDials.Load(); got != float64(dials) {
-		t.Errorf("allowance_attempts_total counts %v primary attempts, the transport saw %d", got, dials)
-	}
-	// Until the breaker opens, each request makes at most a dial and its quick retry, and
-	// at most one request per worker is out when the count reaches the threshold. Each
-	// worker's attempt in flight at the kill is also counted after it. The 10s cooldown
-	// sends no probe before the run ends.
-	got, bound := attempted(t, reg, "openai")-beforeKill, float64(2*(failures+workers)+workers)
-	if got > bound {
-		t.Errorf("%v primary attempts after the kill, want at most %v: the breaker never stopped them", got, bound)
-	}
-	if opened, _ := sample(t, reg, "allowance_breaker_transitions_total", map[string]string{"provider": "openai", "to": "open"}); opened != 1 {
-		t.Errorf("the primary's breaker opened %v times, want once", opened)
-	}
-	if skipped, _ := sample(t, reg, "allowance_attempts_total", map[string]string{"provider": "openai", "result": "skipped_open"}); skipped < float64(afterKill)/2 {
-		t.Errorf("%v requests skipped the open primary, want most of the %d after the kill", skipped, afterKill)
-	}
-	t.Logf("%v primary attempts after the kill, bound %v; %d requests read by the primary, %d by the backup", got, bound, len(primaryIDs), len(backupIDs))
+	readOnce(t, map[string]*reads{"primary": primaryReads, "backup": backupReads})
+	checkKilled(t, reg, "openai", dialed.to(primary), beforeKill, failures, workers, afterKill)
 
-	if err := gw.Wait(ctx); err != nil {
-		t.Fatal(err)
-	}
-	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := w.Close(closeCtx); err != nil {
-		t.Fatal(err)
-	}
-	conn, err := pgx.Connect(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
-	var rows, over, overran int
-	if err := conn.QueryRow(ctx, `select count(*), count(*) filter (where charged_nanos > reserved_nanos), count(*) filter (where settle <> 'settled')
-from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &overran); err != nil {
-		t.Fatal(err)
-	}
-	if rows != total || over != 0 || overran != 0 {
-		t.Fatalf("%d ledger rows for %d requests, %d charged above their reservation, %d not settled cleanly", rows, total, over, overran)
-	}
-	// Nanos per token at fallbackPolicy's prices: input, cached input, output.
-	prices := map[string][3]int64{"gpt-5.4-mini": {1000, 500, 2000}, "mini-b": {3000, 1000, 4000}}
-	served := map[string]int{}
-	var misrouted int
-	if err := conn.QueryRow(ctx, `select count(*) from allowance.requests where end_user = any($1) and (route <> 'gpt-5.4-mini'
-  or (model, provider, target_index) not in (('gpt-5.4-mini', 'openai', 0), ('mini-b', 'openai-b', 1)) or attempts not between 1 and 4)`, users).Scan(&misrouted); err != nil {
-		t.Fatal(err)
-	}
-	if misrouted != 0 {
-		t.Errorf("%d ledger rows do not name the route, the served target and its position, or 1 to 4 attempts", misrouted)
-	}
-	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, output_tokens, charged_nanos
-from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for actual.Next() {
-		var model string
-		var input, cached, output, charged int64
-		if err := actual.Scan(&model, &input, &cached, &output, &charged); err != nil {
-			t.Fatal(err)
-		}
-		p, known := prices[model]
-		if want := input*p[0] + cached*p[1] + output*p[2]; !known || charged != want {
-			t.Errorf("row served by %s with usage %d/%d/%d charged %d, want %d at its own price", model, input, cached, output, charged, want)
-		}
-		served[model]++
-	}
-	if err := actual.Err(); err != nil {
-		t.Fatal(err)
-	}
+	served := checkLedger(t, gw, w, dbURL, rdb, users, len(results), []target{
+		{"gpt-5.4-mini", "openai", [4]int64{1000, 500, 0, 2000}},
+		{"mini-b", "openai-b", [4]int64{3000, 1000, 0, 4000}},
+	})
 	if served["mini-b"] < afterKill {
 		t.Errorf("%d rows charged at the backup's price, want at least the %d requests after the kill", served["mini-b"], afterKill)
-	}
-	for _, user := range users {
-		var charged int64
-		if err := conn.QueryRow(ctx, `select coalesce(sum(charged_nanos), 0) from allowance.requests where end_user = $1`, user).Scan(&charged); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := dayCounter(t, rdb, "riven", map[string]string{"X-End-User-ID": user}); got != charged {
-			t.Errorf("user %s: Redis day counter %d, ledger charged %d", user, got, charged)
-		}
 	}
 }
