@@ -443,7 +443,7 @@ type Config struct {
 type Resilience struct {
 	StreamHeaderTimeout time.Duration // request written -> 2xx headers, streams and translated providers. Default 30s.
 	HeaderTimeout       time.Duration // the same for OpenAI non-stream. Default 5m.
-	IdleTimeout         time.Duration // between body reads after commit. Default 60s.
+	IdleTimeout         time.Duration // one upstream body read after commit. Default 60s.
 	RetryWindow         time.Duration // no new attempt starts after this since the first. Default 20s.
 	MaxAttempts         int           // across all targets. Default 4.
 	TriesPerTarget      int           // Default 2.
@@ -540,7 +540,7 @@ Routes map[string][]string `yaml:"routes"` // NEW
 
 ## 4. The attempt loop
 
-Every attempt runs on `context.WithoutCancel(r.Context())` under the 15 minute `requestLifetime`, as in M3, so a client that leaves mid-attempt still lets the gateway read the usage. Each attempt also gets its own timer that cancels it. The timer is armed with the header timeout until headers arrive, then re-armed with `IdleTimeout` on every body read. `httptrace.ClientTrace.WroteRequest` sets `wrote`, and that flag is what separates "never reached the provider" from "maybe billed".
+Every attempt runs on `context.WithoutCancel(r.Context())` under the 15 minute `requestLifetime`, as in M3, so a client that leaves mid-attempt still lets the gateway read the usage. Each attempt also gets its own timer that cancels it. The timer is armed with the header timeout until headers arrive. At commit it stops, and from then on it runs with `IdleTimeout` only while a body read waits on the provider, so a client slow to take the stream never makes a healthy provider look stalled. If it fired as the 2xx headers came, the attempt is `noResponse`. `httptrace.ClientTrace.WroteRequest` sets `wrote`, and that flag is what separates "never reached the provider" from "maybe billed".
 
 ```
 serve(w, r, plan, maxOut):
@@ -608,7 +608,7 @@ Timeouts, all in one place (`Resilience` defaults):
 | TLS handshake | 10s (transport) | attempt: `retry`, unbilled |
 | Request written -> headers, streams and Anthropic/Gemini (always streamed upstream) | 30s | attempt: `noResponse`, Reserved |
 | Request written -> headers, OpenAI non-stream | 5m | attempt: `noResponse`, Reserved |
-| Between body reads after commit | 60s | request: `upstream_truncated`, Reserved |
+| One upstream body read after commit (not the client's writes) | 60s | request: `upstream_truncated`, Reserved |
 | Error body after non-2xx headers | the rest of the header timeout | attempt: classified by its status, the body dropped |
 | New attempts allowed | 20s since the first | loop: exhausted |
 | Whole request | 15m (`requestLifetime`, unchanged; `DefaultHoldTTL` still covers it) | request |

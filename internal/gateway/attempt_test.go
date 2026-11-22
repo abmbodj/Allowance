@@ -1,11 +1,77 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/abmbodj/allowance/internal/budget"
+	"github.com/abmbodj/allowance/internal/provider"
 )
+
+// roundTrip stands in for the transport where a real server cannot pin the timing: it
+// fires the trace hooks itself, as net/http would.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func wroteHeaders(r *http.Request) {
+	if h := httptrace.ContextClientTrace(r.Context()).WroteHeaders; h != nil {
+		h()
+	}
+}
+
+func wroteRequest(r *http.Request, err error) {
+	if h := httptrace.ContextClientTrace(r.Context()).WroteRequest; h != nil {
+		h(httptrace.WroteRequestInfo{Err: err})
+	}
+}
+
+// serveVia runs the loop over two targets, a primary and its fallback, through rt.
+func serveVia(t *testing.T, res Resilience, rt roundTrip) (*httptest.ResponseRecorder, served, int32) {
+	t.Helper()
+	e := provider.Endpoint{Kind: provider.OpenAI, BaseURL: "http://upstream.test"}
+	g := New(Config{Providers: map[string]provider.Endpoint{"openai": e}, Resilience: res, Metrics: prometheus.NewRegistry()})
+	var calls atomic.Int32
+	g.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return rt(r)
+	})
+	call := provider.Passthrough(e, []byte(`{}`))
+	p := plan{{target: budget.Target{Provider: "openai", Model: "a"}, call: call}, {target: budget.Target{Provider: "openai", Model: "b"}, index: 1, call: call}}
+	w := httptest.NewRecorder()
+	s := g.serve(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), p, 0, true, &requestTimes{})
+	return w, s, calls.Load()
+}
+
+// ctxBody reads as a real response body does once its request's context ends.
+type ctxBody struct{ ctx context.Context }
+
+func (b ctxBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (ctxBody) Close() error { return nil }
+
+func TestServe_HeadersAsTheHeaderTimerFiresAreNoResponse(t *testing.T) {
+	w, s, calls := serveVia(t, Resilience{StreamHeaderTimeout: 20 * time.Millisecond}, func(r *http.Request) (*http.Response, error) {
+		wroteHeaders(r)
+		wroteRequest(r, nil)
+		<-r.Context().Done()
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: ctxBody{r.Context()}}, nil
+	})
+	if w.Code != http.StatusGatewayTimeout || s.out != outcomeUpstreamNoResponse || calls != 1 {
+		t.Fatalf("status %d outcome %s after %d attempts, want one attempt ending 504 upstream_no_response", w.Code, s.out, calls)
+	}
+}
 
 // Only retry and shed lead to another attempt, and both are proven unbilled: nothing was
 // written, or the provider answered with an error status.

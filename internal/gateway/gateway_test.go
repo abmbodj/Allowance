@@ -452,6 +452,30 @@ func TestStreamOutcome(t *testing.T) {
 	}
 }
 
+func TestSlowClientIsNotAnIdleUpstream(t *testing.T) {
+	logs := captureLogs(t)
+	const size = 32 << 20
+	up := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write(bytes.Repeat([]byte("x"), size))
+	}))
+	cfg := config(up.URL)
+	cfg.Resilience.IdleTimeout = 300 * time.Millisecond
+	gw := serve(t, gateway.New(cfg))
+
+	resp := post(t, t.Context(), gw, streamBody, authed)
+	// The gateway's writes block on the full socket while the client does not read.
+	time.Sleep(2 * time.Second)
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || len(got) != size {
+		t.Fatalf("read %d bytes, err %v, want all %d", len(got), err, size)
+	}
+	if attrs, _ := logs.completion(t); attrs["outcome"] != "ok" {
+		t.Fatalf("logged outcome %q, want ok: a stalled client is not a stalled upstream", attrs["outcome"])
+	}
+}
+
 func TestStreamCompletesWithoutFlusher(t *testing.T) {
 	logs := captureLogs(t)
 	up := serve(t, mockprovider.New(mockprovider.Config{Chunks: 2}))

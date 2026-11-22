@@ -144,7 +144,13 @@ targets:
 			s.target, s.index = pl.target, pl.index
 			t.upstreamReq = time.Now()
 			resp, wrote, timer, err := g.do(ctx, pl.call, r.Header.Get("Accept"), maxOut, timeout)
-			switch classify(wrote, resp, err) {
+			c := classify(wrote, resp, err)
+			if c == committed && !timer.Stop() {
+				// The header timer fired as the headers came, so the body is already cut off.
+				resp.Body.Close()
+				c, err = noResponse, context.DeadlineExceeded
+			}
+			switch c {
 			case committed:
 				defer resp.Body.Close()
 				defer timer.Stop()
@@ -169,7 +175,7 @@ targets:
 				last.call, last.status, last.header, last.body = pl.call, resp.StatusCode, resp.Header, body
 			}
 			timer.Stop()
-			switch classify(wrote, resp, err) {
+			switch c {
 			case final:
 				return g.relayError(w, s, last.call, last.status, last.header, last.body)
 			case shed:
@@ -247,7 +253,8 @@ func sleep(r *http.Request, d time.Duration) bool {
 	}
 }
 
-// idleBody re-arms the attempt's timer before each read, so a stalled stream ends.
+// idleBody arms the attempt's timer around each upstream read only, so a stalled upstream
+// ends the stream and a client slow to take it does not.
 type idleBody struct {
 	io.Reader
 	timer *time.Timer
@@ -256,5 +263,6 @@ type idleBody struct {
 
 func (b idleBody) Read(p []byte) (int, error) {
 	b.timer.Reset(b.idle)
+	defer b.timer.Stop()
 	return b.Reader.Read(p)
 }
