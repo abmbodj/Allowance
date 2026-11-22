@@ -520,6 +520,11 @@ Settlement table (one switch in `settlement`):
 | No attempt reached a provider (`upstream_unavailable`, every breaker open), or the final status is non-2xx (client 4xx, or exhausted 5xx/429) | `Nothing` |
 | `upstream_no_response`, `upstream_truncated`, 2xx without usage, `client_gone` without usage | `Reserved` |
 
+Two known costs of this table, accepted for M2:
+
+- A 5xx counts as proven unbilled, but an intermediary's 502, 504 or 524 in front of a provider does not prove the model never ran. The fallback attempt is then a second possibly-billed attempt. The hold still covers the dearer target's worst case, so the budget cap holds, but the charge can under-count the provider's real bill. One run against real keys and an invoice can settle whether 504 and 524 should be `noResponse` instead.
+- `Reserved` keeps the whole hold, which is the dearest eligible target's worst case. A truncation or no-response on the cheap primary is therefore charged the route's dearest worst case, not the primary's. That over-charges the user and never the budget. A "served model's worst case" charge, capped by the hold, would fix it in a later PR.
+
 ---
 
 ## 3. Policy YAML shape
@@ -602,6 +607,8 @@ serve(w, r, plan, maxOut):
 ```
 
 The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (429), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
+
+A single-target route, which includes every implicit route and budgets-off mode, is its own last target. So unlike M3 it retries a connect error, a 5xx, a 401 or a 403 once, after a jittered backoff or a `Retry-After` of at most 5s, inside the 20s retry window. This is intended: each of those attempts is proven unbilled, and a second try often clears a transient 5xx. A 401 or 403 rarely clears, and the second try costs at most one backoff.
 
 Timeouts, all in one place (`Resilience` defaults):
 
