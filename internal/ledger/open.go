@@ -32,7 +32,8 @@ func Open(ctx context.Context, url string, reg prometheus.Registerer) (*Writer, 
 	var current, routes bool
 	err = pool.QueryRow(ctx, `select coalesce((select pg_get_constraintdef(oid) like '%upstream_no_response%' from pg_constraint
   where conrelid = 'allowance.requests'::regclass and conname = 'requests_outcome_check'), false),
-  exists (select from information_schema.columns where table_schema = 'allowance' and table_name = 'requests' and column_name = 'cache_write_input_tokens')`).Scan(&current, &routes)
+  (select count(*) = 5 from information_schema.columns where table_schema = 'allowance' and table_name = 'requests'
+    and column_name in ('route', 'provider', 'attempts', 'target_index', 'cache_write_input_tokens'))`).Scan(&current, &routes)
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000"):

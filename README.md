@@ -58,4 +58,6 @@ Postgres applies the migrations only to an empty volume. After pulling a new mig
 docker compose -f deploy/compose.yaml exec -T postgres psql -U allowance -d allowance < internal/ledger/migrations/0003_routes.sql
 ```
 
+0003 is safe to apply while the old gateway runs: its rows still land, with provider `openai` and a null route. Its two backfill updates rewrite every existing row in one statement each. On a large table, skip them and run them in batches afterward, for example `update allowance.requests set route = model where id in (select id from allowance.requests where route is null limit 10000)` until it updates nothing, and the same for `cache_write_input_tokens`.
+
 The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).

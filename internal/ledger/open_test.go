@@ -174,3 +174,30 @@ func TestOpen_RefusesASchemaMissingAMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestOpen_RefusesATableMissingOne0003Column(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+	if _, err := pool.Exec(ctx, "drop database if exists partial"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "create database partial"); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(databaseURL(t))
+	u.Path = "/partial"
+	if err := migrate(ctx, u.String()); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "alter table allowance.requests drop column target_index"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Open(ctx, u.String(), prometheus.NewRegistry()); err == nil || !strings.Contains(err.Error(), "0003_routes.sql") {
+		t.Fatalf("Open on a table without target_index: %v, want an error naming 0003", err)
+	}
+}
