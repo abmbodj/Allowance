@@ -73,7 +73,8 @@ const (
 	final
 	// retry is proven unbilled: no connection, a 5xx, or an auth error.
 	retry
-	// shed is a 429: proven unbilled. Block the endpoint and take the next target.
+	// shed is a 429: proven unbilled. Block the endpoint if the 429 says it is throttled,
+	// and take the next target.
 	shed
 	// noResponse means the request was written and no headers came: it may be billed, so
 	// the loop stops.
@@ -101,6 +102,13 @@ func classify(wrote bool, resp *http.Response, err error) class {
 // and the error is unexported, so it is matched by its text.
 func closedIdle(err error) bool {
 	return strings.Contains(err.Error(), "http: server closed idle connection")
+}
+
+// throttled is a 429 that says the endpoint is over its limit, so every caller would get
+// one: it gives Retry-After, or reports a request or token limit spent. Any other 429 is
+// about its own request, such as one too large for the tokens-per-minute limit.
+func throttled(h http.Header) bool {
+	return h.Get("Retry-After") != "" || h.Get("X-Ratelimit-Remaining-Requests") == "0" || h.Get("X-Ratelimit-Remaining-Tokens") == "0"
 }
 
 // retryAfter parses Retry-After as seconds or an HTTP date, capped at a minute. It is 0
@@ -222,7 +230,9 @@ targets:
 				continue targets
 			case shed:
 				ticket.Report(breaker.Neutral)
-				br.Block(time.Now().Add(max(retryAfter(resp.Header, time.Now()), time.Second)))
+				if throttled(resp.Header) {
+					br.Block(time.Now().Add(max(retryAfter(resp.Header, time.Now()), time.Second)))
+				}
 				continue targets
 			}
 			ticket.Report(breaker.Failure)

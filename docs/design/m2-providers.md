@@ -494,7 +494,7 @@ const (
 	committed   class = iota // 2xx headers: stop, relay
 	final                    // client 4xx: relay the error, charge nothing
 	retry                    // proven unbilled: connect error, 5xx, 529, 401/403
-	shed                     // 429: proven unbilled, block the endpoint, go to the next target
+	shed                     // 429: proven unbilled, block the endpoint if throttled, go to the next target
 	noResponse               // request written, no headers in time or connection lost: maybe billed, stop
 )
 
@@ -586,7 +586,9 @@ serve(w, r, plan, maxOut):
         return served{out: upstream_no_response}                    // Reserved; loop ends here
       case shed:                                                    // 429
         ticket.Report(Neutral)
-        br.Block(now + max(retryAfter(resp.Header), 1s))
+        if throttled(resp.Header): br.Block(now + max(retryAfter(resp.Header), 1s))
+        // throttled: Retry-After, or x-ratelimit-remaining-requests or -tokens at 0. Any
+        // other 429 is about this request alone, such as one too large for the TPM limit.
         drain and close body; last = {status: 429}
         break                                                       // next target now, no wait
       case retry:                                                   // connect error, 5xx, 529, 401, 403
@@ -608,7 +610,7 @@ serve(w, r, plan, maxOut):
     return served{out: upstream_unavailable or ok-with-non-2xx}     // Nothing: every attempt proven unbilled
 ```
 
-The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (429), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
+The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (a 429 that says the endpoint is throttled), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
 
 A single-target route, which includes every implicit route and budgets-off mode, is its own last target. So unlike M3 it retries a connect error, a 5xx, a 401 or a 403 once, after a jittered backoff or a `Retry-After` of at most 5s, inside the 20s retry window. This is intended: each of those attempts is proven unbilled, and a second try often clears a transient 5xx. A 401 or 403 rarely clears, and the second try costs at most one backoff.
 

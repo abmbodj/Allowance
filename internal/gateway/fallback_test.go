@@ -270,6 +270,43 @@ func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {
 	}
 }
 
+// A 429 blocks the endpoint for everyone only when it says the endpoint is throttled. A
+// 429 about one request, such as one too large for the tokens-per-minute limit, is that
+// request's answer alone.
+func TestFallback_OneRequestsRateLimitDoesNotBlockOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		header  []string
+		blocked bool
+	}{
+		{"a 429 about the request", nil, false},
+		{"a 429 with Retry-After", []string{"Retry-After", "30"}, true},
+		{"a 429 with the request limit spent", []string{"X-Ratelimit-Remaining-Requests", "0"}, true},
+		{"a 429 with the token limit spent", []string{"X-Ratelimit-Remaining-Tokens", "0"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			up := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+				if n.Add(1) == 1 {
+					status(http.StatusTooManyRequests, tc.header...).h(w, r)
+					return
+				}
+				mockprovider.New(mockprovider.Config{Chunks: 1}).ServeHTTP(w, r)
+			}}
+			gw := serve(t, gateway.New(config(serve(t, up).URL)))
+
+			if resp := post(t, t.Context(), gw, chatBody, authed); resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("first user got %d, want its 429 relayed", resp.StatusCode)
+			}
+			other := map[string]string{"Authorization": "Bearer " + appKey, "X-End-User-ID": "user-2"}
+			resp := post(t, t.Context(), gw, chatBody, other)
+			if blocked := resp.StatusCode == http.StatusServiceUnavailable; blocked != tc.blocked || (!blocked && resp.StatusCode != http.StatusOK) {
+				t.Fatalf("second user got %d after %d upstream calls, want blocked %v", resp.StatusCode, up.calls.Load(), tc.blocked)
+			}
+		})
+	}
+}
+
 func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	rdb := newRedis(t, redisURL(t))
 	primary, backup := status(503), status(503)
