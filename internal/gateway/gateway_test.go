@@ -155,7 +155,7 @@ func TestNonStreamRoundTrip(t *testing.T) {
 		mock.ServeHTTP(w, r)
 	}))
 
-	resp := post(t, t.Context(), gw, chatBody, authed)
+	resp := post(t, t.Context(), gw, chatBody, map[string]string{"Authorization": "Bearer " + appKey, "X-End-User-ID": "user-1", "Accept": "application/json"})
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -175,6 +175,9 @@ func TestNonStreamRoundTrip(t *testing.T) {
 	}
 	if auth := seen.Get("Authorization"); auth != "Bearer "+upstreamKey {
 		t.Fatalf("upstream Authorization = %q, want gateway key", auth)
+	}
+	if accept := seen.Get("Accept"); accept != "application/json" {
+		t.Fatalf("upstream Accept = %q, want the client's", accept)
 	}
 	for k, vs := range seen {
 		for _, v := range vs {

@@ -280,6 +280,11 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, call provider.
 		errUpstream.write(w)
 		return errUpstream.status, outcomeUpstreamUnavailable, nil, err
 	}
+	// The client's Accept reaches an upstream that speaks the client's format. A
+	// translating adapter sets its own.
+	if accept := r.Header.Get("Accept"); accept != "" && req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", accept)
+	}
 	t.upstreamReq = time.Now()
 	resp, err := g.client.Do(req)
 	if err != nil {
