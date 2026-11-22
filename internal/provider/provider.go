@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/abmbodj/allowance/internal/budget"
@@ -54,6 +55,11 @@ func New(e Endpoint) Adapter {
 	}
 	panic("provider: unknown kind " + string(e.Kind))
 }
+
+// ErrNotStarted is a decoder error for a provider that refused the request in its body
+// before it began a message, such as Anthropic's overloaded_error sent after 2xx headers.
+// Nothing was generated, so the attempt is proven unbilled.
+var ErrNotStarted = errors.New("provider refused the request before starting a message")
 
 // Passthrough is the Call for budgets-off mode: the raw body to an OpenAI-compatible
 // endpoint, unparsed and unmetered.

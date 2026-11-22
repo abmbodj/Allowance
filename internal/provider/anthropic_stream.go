@@ -167,6 +167,9 @@ func (d *anthropicDecoder) event(data []byte) ([]byte, error) {
 		u, ok := d.Usage()
 		return append(d.cw.Finish(d.finish), d.cw.Done(u, ok)...), nil
 	case "error":
+		if d.cw == nil {
+			return nil, fmt.Errorf("%w: anthropic stream error %s: %s", ErrNotStarted, ev.Error.Type, ev.Error.Message)
+		}
 		return nil, fmt.Errorf("anthropic stream error %s: %s", ev.Error.Type, ev.Error.Message)
 	}
 	// content_block_stop, ping, and event types added later carry nothing to translate.

@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -139,6 +140,23 @@ func TestAnthropic_ABrokenStreamIsAnError(t *testing.T) {
 	} {
 		if _, _, _, err := decode(t, provider.AnthropicDecoder("claude-haiku-4-5", true, false), upstream, 9); err == nil {
 			t.Errorf("%s: decoded without an error", name)
+		}
+	}
+	// An error before message_start, such as overloaded_error, comes before anything was
+	// generated, so the gateway may treat the attempt as unbilled. One after it may not.
+	errorEvent := ev("error", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+	for _, tc := range []struct {
+		name, upstream string
+		unbilled       bool
+	}{
+		{"before message_start", ev("ping", `{"type":"ping"}`) + errorEvent, true},
+		{"after message_start", full[:strings.Index(full, "event: content_block_start")] + errorEvent, false},
+	} {
+		for _, stream := range []bool{true, false} {
+			_, _, _, err := decode(t, provider.AnthropicDecoder("claude-haiku-4-5", stream, false), tc.upstream, 9)
+			if err == nil || errors.Is(err, provider.ErrNotStarted) != tc.unbilled {
+				t.Errorf("error event %s, stream %v: err %v, want ErrNotStarted %v", tc.name, stream, err, tc.unbilled)
+			}
 		}
 	}
 	// Anthropic may add event types; they carry nothing to translate.
