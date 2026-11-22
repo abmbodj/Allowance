@@ -37,7 +37,7 @@ const (
         daily_cap: "0.05"
         monthly_cap: "0.3"
         completion_tokens: {default: 500, max: 1000}
-        models: [small, big]`
+        models: [small, big, both]`
 	// team's monthly cap is below its daily cap, so a check that skips either cap shows.
 	diffTeam = `
       team:
@@ -45,11 +45,15 @@ const (
         daily_cap: "0.2"
         monthly_cap: "0.15"
         completion_tokens: {default: 200, max: 2000}
-        models: [small, big]`
+        models: [small, big, both]`
+	// both reserves for two targets whose input bounds differ, and big's cache writes cost
+	// more than its fresh input.
 	diffHead = `
 models:
   small: {input: "1", cached_input: "0.5", output: "2", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
-  big: {input: "10", output: "20", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+  big: {provider: other, input: "10", cache_write_input: "12.5", output: "20", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+routes:
+  both: [small, big]
 apps:
   riven:
     default_tier: free
@@ -66,13 +70,16 @@ type modelTier struct {
 
 var modelTiers = map[string]modelTier{
 	"free": {3_000_000, 20_000_000, 100, 100, []string{"small"}},
-	"pro":  {50_000_000, 300_000_000, 500, 1000, []string{"small", "big"}},
-	"team": {200_000_000, 150_000_000, 200, 2000, []string{"small", "big"}},
+	"pro":  {50_000_000, 300_000_000, 500, 1000, []string{"small", "big", "both"}},
+	"team": {200_000_000, 150_000_000, 200, 2000, []string{"small", "big", "both"}},
 }
 
-var modelPrices = map[string]struct{ input, cached, output Nanos }{
-	"small": {1000, 500, 2000},
-	"big":   {10_000, 10_000, 20_000},
+var modelRoutes = map[string][]string{"small": {"small"}, "big": {"big"}, "both": {"small", "big"}, "unpriced": {"unpriced"}}
+
+// reserve is each model's dearest input price, which every input token is reserved at.
+var modelPrices = map[string]struct{ input, cached, write, reserve, output Nanos }{
+	"small": {1000, 500, 1000, 1000, 2000},
+	"big":   {10_000, 10_000, 12_500, 12_500, 20_000},
 }
 
 // view is one replica's Budget. Replicas can run different configs during a rollout.
@@ -180,15 +187,18 @@ func (a *modelAccount) tierFor(v view) string {
 func (a *modelAccount) admit(v view, d Demand, now time.Time) (admitResult, *modelHold) {
 	name := a.tierFor(v)
 	t := modelTiers[name]
-	pr, priced := modelPrices[d.Model]
-	if !priced || !slices.Contains(t.models, d.Model) {
+	if !slices.Contains(t.models, d.Route) {
 		return admitResult{Kind: ModelNotInTier, Tier: name}, nil
 	}
 	out := t.defaultOut
 	if d.MaxOutputTokens != nil {
 		out = min(*d.MaxOutputTokens, t.maxOut)
 	}
-	amount := Nanos(d.InputTokens)*pr.input + Nanos(out*max(d.N, 1))*pr.output
+	var amount Nanos
+	for _, target := range d.Targets {
+		pr := modelPrices[target.Model]
+		amount = max(amount, Nanos(target.InputTokens)*pr.reserve+Nanos(out*max(d.N, 1))*pr.output)
+	}
 	if amount > t.dayCap || amount > t.monthCap {
 		return admitResult{Kind: ExceedsPeriod, Tier: name}, nil
 	}
@@ -219,21 +229,21 @@ const (
 
 func (k settleKind) String() string { return [...]string{"actual", "nothing", "reserved"}[k] }
 
-func (k settleKind) charge(u Usage) Charge {
-	return [...]Charge{Actual(u), Nothing(), Reserved()}[k]
+func (k settleKind) charge(model string, u Usage) Charge {
+	return [...]Charge{Actual(model, u), Nothing(), Reserved()}[k]
 }
 
 // settle returns whether the actual cost exceeded the reservation. A hold that already
 // settled answers with its first settle's outcome, and an expired one changes nothing.
-func (a *modelAccount) settle(h *modelHold, k settleKind, u Usage) bool {
+func (a *modelAccount) settle(h *modelHold, k settleKind, model string, u Usage) bool {
 	if h.state != live {
 		return h.state == settled && h.violated
 	}
 	h.state = settled
 	switch k {
 	case settleActual:
-		pr := modelPrices[h.demand.Model]
-		h.actual = Nanos(u.Input)*pr.input + Nanos(u.CachedInput)*pr.cached + Nanos(u.Output)*pr.output
+		pr := modelPrices[model]
+		h.actual = Nanos(u.Input)*pr.input + Nanos(u.CachedInput)*pr.cached + Nanos(u.CacheWriteInput)*pr.write + Nanos(u.Output)*pr.output
 	case settleNothing:
 		h.actual = 0
 	case settleReserved:
@@ -330,7 +340,7 @@ func TestDifferential(t *testing.T) {
 	for _, k := range []string{
 		"admitted", "admitted exactly to a cap", "refused " + string(DayCap), "refused " + string(MonthCap), "refused " + string(ModelNotInTier),
 		"refused " + string(ExceedsPeriod), "admitted under default after stored tier left config",
-		"settle actual", "settle nothing", "settle reserved", "settle bound violated", "settle after settle",
+		"settle actual", "settle actual at a fallback target", "settle at a target's worst case", "settle nothing", "settle reserved", "settle bound violated", "settle after settle",
 		"settle after expiry", "settle in a later day", "settle in a later month", "expired by delete", "expired by ttl",
 		"tier applied", "tier stale", "tier equal", "tier unknown", "tier invalid version",
 	} {
@@ -401,18 +411,24 @@ func (d *differential) run(ops int) {
 }
 
 func (d *differential) demand() Demand {
-	dm := Demand{Model: "small", InputTokens: d.rng.Int64N(1500), N: d.rng.Int64N(4)}
+	dm := Demand{Route: "small", N: d.rng.Int64N(4)}
 	switch r := d.rng.IntN(100); {
-	case r < 35:
-		dm.Model = "big"
+	case r < 20:
+		dm.Route = "big"
 	case r < 40:
-		dm.Model = "unpriced"
+		dm.Route = "both"
+	case r < 45:
+		dm.Route = "unpriced"
 	}
-	switch r := d.rng.IntN(100); {
-	case r < 1:
-		dm.InputTokens = 1<<40 + d.rng.Int64N(1<<40)
-	case r < 9:
-		dm.InputTokens = d.rng.Int64N(200_000)
+	for _, m := range modelRoutes[dm.Route] {
+		in := d.rng.Int64N(1500)
+		switch r := d.rng.IntN(100); {
+		case r < 1:
+			in = 1<<40 + d.rng.Int64N(1<<40)
+		case r < 9:
+			in = d.rng.Int64N(200_000)
+		}
+		dm.Targets = append(dm.Targets, TargetDemand{m, in})
 	}
 	if d.rng.IntN(100) < 60 {
 		dm.MaxOutputTokens = ptr(d.rng.Int64N(2500))
@@ -429,7 +445,7 @@ func (d *differential) edgeDemand(a *modelAccount, v view) Demand {
 	room := min(t.dayCap-c[day], t.monthCap-c[month])
 	// small costs 1000 per input token plus 2000 for the single output token.
 	in := max(0, int64(room-2000)/1000) + d.rng.Int64N(2)
-	return Demand{Model: "small", InputTokens: in, MaxOutputTokens: ptr(1)}
+	return Demand{Route: "small", Targets: []TargetDemand{{"small", in}}, MaxOutputTokens: ptr(1)}
 }
 
 func (d *differential) admit(a *modelAccount) {
@@ -507,7 +523,7 @@ func fmtDemand(dm Demand) string {
 	if dm.MaxOutputTokens != nil {
 		out = strconv.FormatInt(*dm.MaxOutputTokens, 10)
 	}
-	return fmt.Sprintf("{%s in=%d out=%s n=%d}", dm.Model, dm.InputTokens, out, dm.N)
+	return fmt.Sprintf("{%s %v out=%s n=%d}", dm.Route, dm.Targets, out, dm.N)
 }
 
 func (d *differential) pickHold(a *modelAccount) *modelHold {
@@ -532,23 +548,39 @@ func (d *differential) settle(a *modelAccount) {
 	case r < 40:
 		kind = settleReserved
 	}
+	// Any target of the hold may be the one that served it.
+	ti := d.rng.IntN(len(h.demand.Targets))
+	target := h.demand.Targets[ti]
 	var u Usage
+	inBounds := true
 	if kind == settleActual {
-		u.Input = d.rng.Int64N(h.demand.InputTokens + 1)
-		u.CachedInput = d.rng.Int64N(h.demand.InputTokens - u.Input + 1)
-		outMax := h.maxOut * max(h.demand.N, 1)
+		in, outMax := target.InputTokens, h.maxOut*max(h.demand.N, 1)
+		u.Input = d.rng.Int64N(in + 1)
+		u.CachedInput = d.rng.Int64N(in - u.Input + 1)
+		u.CacheWriteInput = d.rng.Int64N(in - u.Input - u.CachedInput + 1)
 		u.Output = d.rng.Int64N(outMax + 1)
-		if d.rng.IntN(100) < 7 {
-			u.Output = outMax + 1 + d.rng.Int64N(100)
+		switch r := d.rng.IntN(100); {
+		case r < 7:
+			u.Output, inBounds = outMax+1+d.rng.Int64N(100), false
+		case r < 17:
+			// Cache writes are each model's dearest input here.
+			u = Usage{CacheWriteInput: in, Output: outMax}
+			d.seen["settle at a target's worst case"]++
 		}
 	}
 	before := h.state
 	now := d.clock.now()
 	day, month := periodKeys(a.acct, now)
-	wantViolated := a.settle(h, kind, u)
+	wantViolated := a.settle(h, kind, target.Model, u)
 
 	monthBefore, _ := d.rdb.Get(d.ctx, h.month).Int64()
-	rec := h.real.Settle(d.ctx, kind.charge(u))
+	rec := h.real.Settle(d.ctx, kind.charge(target.Model, u))
+	if before == live && inBounds && rec.Result == Overran {
+		d.fail("usage within %s's bounds overran the reservation", target.Model)
+	}
+	if kind == settleActual && before == live && ti > 0 {
+		d.seen["settle actual at a fallback target"]++
+	}
 	monthAfter, _ := d.rdb.Get(d.ctx, h.month).Int64()
 	d.log("settle %s %s %+v (was %s) -> model violated=%t, redis %s charged=%d err=%v", h.id, kind, u, before, wantViolated, rec.Result, rec.Charged, rec.Err)
 	want := Settled

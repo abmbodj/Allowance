@@ -2,6 +2,7 @@ package budget
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -25,8 +26,26 @@ const maxCap Nanos = 1 << 53
 type Policy struct {
 	prices map[string]price
 	bounds map[string]InputBounds
-	apps   map[string]app
+	// routes already holds each priced model's implicit one-target route.
+	routes    map[string][]Target
+	providers []string
+	apps      map[string]app
 }
+
+// Target is one priced model and the provider endpoint that serves it.
+type Target struct {
+	// Provider is an endpoint name, such as "openai".
+	Provider string
+	// Model is the provider's model id, a key of the policy's models.
+	Model string
+}
+
+// Route returns the targets for what a client sent as model, in fallback order, or nil
+// when the policy knows no such name.
+func (p *Policy) Route(name string) []Target { return p.routes[name] }
+
+// Providers lists every endpoint name the policy's models use, sorted.
+func (p *Policy) Providers() []string { return p.providers }
 
 // InputBounds are a model's constants in the byte bound on input tokens.
 type InputBounds struct {
@@ -49,7 +68,7 @@ func (p *Policy) HasApp(name string) bool {
 }
 
 // price is per token.
-type price struct{ input, cachedInput, output Nanos }
+type price struct{ input, cachedInput, cacheWriteInput, output Nanos }
 
 type app struct {
 	defaultTier string
@@ -66,14 +85,17 @@ type tier struct {
 
 type policyFile struct {
 	Models map[string]struct {
-		Input         string `yaml:"input"`
-		CachedInput   string `yaml:"cached_input"`
-		Output        string `yaml:"output"`
-		ImageTokens   *int64 `yaml:"image_token_cap"`
-		SegmentTokens *int64 `yaml:"segment_overhead_tokens"`
-		BaseTokens    *int64 `yaml:"base_overhead_tokens"`
+		Provider        string `yaml:"provider"`
+		Input           string `yaml:"input"`
+		CachedInput     string `yaml:"cached_input"`
+		CacheWriteInput string `yaml:"cache_write_input"`
+		Output          string `yaml:"output"`
+		ImageTokens     *int64 `yaml:"image_token_cap"`
+		SegmentTokens   *int64 `yaml:"segment_overhead_tokens"`
+		BaseTokens      *int64 `yaml:"base_overhead_tokens"`
 	} `yaml:"models"`
-	Apps map[string]struct {
+	Routes map[string][]string `yaml:"routes"`
+	Apps   map[string]struct {
 		DefaultTier string              `yaml:"default_tier"`
 		Tiers       map[string]tierFile `yaml:"tiers"`
 	} `yaml:"apps"`
@@ -103,9 +125,20 @@ func ParsePolicy(data []byte) (*Policy, error) {
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("policy: %w", err)
 	}
-	p := &Policy{prices: map[string]price{}, bounds: map[string]InputBounds{}, apps: map[string]app{}}
+	p := &Policy{prices: map[string]price{}, bounds: map[string]InputBounds{}, routes: map[string][]Target{}, apps: map[string]app{}}
+	// own is each model's implicit route target, which a route of the same name replaces.
+	own := map[string]Target{}
 	for name, m := range f.Models {
 		field := "models." + name
+		provider := cmp.Or(m.Provider, "openai")
+		if !providerName.MatchString(provider) {
+			return nil, fmt.Errorf("policy: %s.provider: %q must match %s", field, provider, providerName)
+		}
+		if !slices.Contains(p.providers, provider) {
+			p.providers = append(p.providers, provider)
+		}
+		own[name] = Target{provider, name}
+		p.routes[name] = []Target{own[name]}
 		var pr price
 		var err error
 		if pr.input, err = parsePrice(m.Input, field+".input"); err != nil {
@@ -114,9 +147,14 @@ func ParsePolicy(data []byte) (*Policy, error) {
 		if pr.output, err = parsePrice(m.Output, field+".output"); err != nil {
 			return nil, err
 		}
-		pr.cachedInput = pr.input
+		pr.cachedInput, pr.cacheWriteInput = pr.input, pr.input
 		if m.CachedInput != "" {
 			if pr.cachedInput, err = parsePrice(m.CachedInput, field+".cached_input"); err != nil {
+				return nil, err
+			}
+		}
+		if m.CacheWriteInput != "" {
+			if pr.cacheWriteInput, err = parsePrice(m.CacheWriteInput, field+".cache_write_input"); err != nil {
 				return nil, err
 			}
 		}
@@ -132,6 +170,24 @@ func ParsePolicy(data []byte) (*Policy, error) {
 			return nil, err
 		}
 		p.bounds[name] = b
+	}
+	slices.Sort(p.providers)
+	for name, models := range f.Routes {
+		field := "routes." + name
+		if len(models) < 1 || len(models) > 4 {
+			return nil, fmt.Errorf("policy: %s: a route has 1 to 4 targets, not %d", field, len(models))
+		}
+		var route []Target
+		for i, m := range models {
+			if _, ok := own[m]; !ok {
+				return nil, fmt.Errorf("policy: %s: %q has no price under models", field, m)
+			}
+			if slices.Contains(models[:i], m) {
+				return nil, fmt.Errorf("policy: %s: %q is listed twice", field, m)
+			}
+			route = append(route, own[m])
+		}
+		p.routes[name] = route
 	}
 	if len(f.Apps) == 0 {
 		return nil, errors.New("policy: apps: at least one app is required")
@@ -190,14 +246,16 @@ func (p *Policy) parseTier(name string, tf tierFile, field string) (tier, error)
 	if len(tf.Models) == 0 {
 		return t, fmt.Errorf("policy: %s.models: at least one model is required", field)
 	}
-	for _, m := range tf.Models {
-		pr, ok := p.prices[m]
+	for _, name := range tf.Models {
+		route, ok := p.routes[name]
 		if !ok {
-			return t, fmt.Errorf("policy: %s.models: %q has no price under models", field, m)
+			return t, fmt.Errorf("policy: %s.models: %q is neither a route nor a priced model", field, name)
 		}
-		worst, ok := mul(t.maxOut, int64(pr.output))
-		if !ok || Nanos(worst) > min(t.dayCap, t.monthCap) {
-			return t, fmt.Errorf("policy: %s.completion_tokens.max: %d output tokens of %s cost more than the daily or monthly cap", field, t.maxOut, m)
+		for _, target := range route {
+			worst, ok := mul(t.maxOut, int64(p.prices[target.Model].output))
+			if !ok || Nanos(worst) > min(t.dayCap, t.monthCap) {
+				return t, fmt.Errorf("policy: %s.completion_tokens.max: %d output tokens of %s cost more than the daily or monthly cap", field, t.maxOut, target.Model)
+			}
 		}
 	}
 	return t, nil
@@ -234,6 +292,8 @@ func parseCap(s, field string) (Nanos, error) {
 	}
 	return Nanos(n), nil
 }
+
+var providerName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 var decimal = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 

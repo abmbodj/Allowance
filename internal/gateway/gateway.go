@@ -202,7 +202,8 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		acct := budget.Account{App: caller.App, User: caller.EndUserID}
-		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand(g.policy.InputBounds(chat.Model))); err != nil {
+		target := budget.TargetDemand{Model: chat.Model, InputTokens: chat.InputTokens(g.policy.InputBounds(chat.Model))}
+		if hold, err = g.budget.Admit(r.Context(), acct, chat.Demand([]budget.TargetDemand{target})); err != nil {
 			g.metrics.observeRefusal(caller.App, err)
 			writeBudgetError(w, r, err, who)
 			return
@@ -218,7 +219,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
 	} else {
 		g.metrics.observeRequest(caller.App, hold.Tier(), chat.Model, chat.Stream, status, out, t)
-		charge, label := settlement(status, out, meter)
+		charge, label := settlement(chat.Model, status, out, meter)
 		attrs = append(attrs, "model", chat.Model, "charge", label)
 		f := requestFacts{caller: caller, model: chat.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
 		go func() {
