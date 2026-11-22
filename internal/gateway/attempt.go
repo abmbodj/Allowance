@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -225,7 +226,10 @@ targets:
 				}
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
 				s.out, s.committedToClient, s.err = relay(w, r, resp.StatusCode, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
-				if s.out == outcomeUpstreamTruncated && !s.committedToClient {
+				// A refusal in the body before any message began is proven unbilled, and
+				// nothing reached the client, so the next target may serve.
+				unbilled := s.out == outcomeUpstreamTruncated && !s.committedToClient && errors.Is(s.err, provider.ErrNotStarted)
+				if s.out == outcomeUpstreamTruncated && !s.committedToClient && !unbilled {
 					// Nothing reached the client yet, as with an aggregated answer, so it
 					// gets a clean error instead of a broken connection.
 					clear(w.Header())
@@ -241,6 +245,11 @@ targets:
 					br.Failure()
 				default:
 					ticket.Report(breaker.Failure)
+				}
+				if unbilled {
+					clear(w.Header())
+					s.status, s.decoder = 0, nil
+					continue targets
 				}
 				return s
 			case noResponse:

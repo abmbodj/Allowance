@@ -120,3 +120,55 @@ func TestAnthropicFallback_ACutAggregateIsAClean502(t *testing.T) {
 	// Claude's worst case: the input bound at its dearest input price, the cache write.
 	waitCounter(t, rdb, user, (int64(len(body))+4+3)*1250+100*5000)
 }
+
+// Anthropic can answer 2xx and then refuse with an error event before it begins a message.
+// Nothing was generated, so the attempt is unbilled: the next target serves, and the
+// request is charged that target's price alone.
+func TestAnthropicFallback_AnErrorBeforeTheMessageFallsBack(t *testing.T) {
+	const policy = `
+models:
+  gpt-5.4-mini: {input: "1", cached_input: "0.5", output: "2", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+  claude-haiku-4-5: {provider: anthropic, input: "1", cached_input: "0.1", cache_write_input: "1.25", output: "5", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+routes:
+  gpt-5.4-mini: [claude-haiku-4-5, gpt-5.4-mini]
+apps:
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 100000, per: 1s, burst: 100000}
+        daily_cap: "10"
+        monthly_cap: "100"
+        completion_tokens: {default: 100, max: 100}
+        models: [gpt-5.4-mini]
+`
+	overloaded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: ping\ndata: {\"type\":\"ping\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+	})
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream %v", stream), func(t *testing.T) {
+			rdb := newRedis(t, redisURL(t))
+			p, err := budget.ParsePolicy([]byte(policy))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config(serve(t, mockprovider.New(mockprovider.Config{Chunks: 4})).URL)
+			cfg.Providers["anthropic"] = provider.Endpoint{Kind: provider.Anthropic, BaseURL: serve(t, overloaded).URL, Key: "sk-ant"}
+			cfg.Policy, cfg.Budget = p, budget.New(budget.Config{Redis: rdb, Policy: p})
+			gw := serve(t, gateway.New(cfg))
+			user := newUser(t)
+
+			body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":%v}`, stream)
+			resp := post(t, t.Context(), gw, body, user)
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Allowance-Provider") != "openai" || !strings.Contains(string(raw), "tok3") {
+				t.Fatalf("status %d from %q, err %v: %s", resp.StatusCode, resp.Header.Get("X-Allowance-Provider"), err, raw)
+			}
+			// The mock's prompt is len(messages)/4+1 tokens, at gpt-5.4-mini's prices.
+			prompt := int64(len(`[{"role":"user","content":"hi"}]`))/4 + 1
+			waitCounter(t, rdb, user, prompt*1000+4*2000)
+		})
+	}
+}
