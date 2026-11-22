@@ -570,6 +570,7 @@ serve(w, r, plan, maxOut):
         return s with target, idx, attempts
       case final:                                                   // 400, 404, 413, 422: client's problem
         ticket.Report(Neutral)
+        if p is a fallback (route index > 0): last = {hidden}; break  // may be the fallback's own error, and can name its model
         write status + p.call.ErrorBody(status, body<=64KiB)
         return served{status, out: ok}                              // Nothing, as M3
       case noResponse:
@@ -593,7 +594,9 @@ serve(w, r, plan, maxOut):
         sleep(wait) or return client_gone if r.Context() ends
   exhausted:
     if allOpen: 503 providers_unavailable, Retry-After = min over plan of br.Until()-now; attempts = 0
-    else if last.status > 0: relay last provider error status and body through call.ErrorBody (M3 passes 5xx through, and its tests pin that)
+    else if last.status > 0 and not hidden: relay last provider error status and body through call.ErrorBody (M3 passes 5xx through, and its tests pin that)
+    // hidden: a 401 or 403, which describes the gateway's own key, or a fallback's client
+    // error. Those become 502 upstream_unavailable, and the log keeps the upstream status.
     else: 502 upstream_unavailable (errUpstream, as M3)
     return served{out: upstream_unavailable or ok-with-non-2xx}     // Nothing: every attempt proven unbilled
 ```

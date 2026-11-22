@@ -128,6 +128,9 @@ func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) 
 				if body := <-backup.bodies; body["model"] != "mini-b" {
 					t.Fatalf("backup got model %v, want its own model id", body["model"])
 				}
+				if p, m := resp.Header.Get("X-Allowance-Provider"), resp.Header.Get("X-Allowance-Model"); p != "openai-b" || m != "mini-b" {
+					t.Fatalf("served by %q %q, want the headers to name openai-b mini-b", p, m)
+				}
 			}
 			if got := tc.primary.calls.Load(); got != tc.primaryCalls {
 				t.Fatalf("primary got %d attempts, want %d", got, tc.primaryCalls)
@@ -180,6 +183,34 @@ func TestFallback_ClientErrorIsFinal(t *testing.T) {
 		t.Fatal("a client error fell back")
 	}
 	waitCounter(t, rdb, user, 0)
+}
+
+// An auth error describes the gateway's own upstream key, and a fallback's client error
+// can name the fallback's model id and need not hold for the model the client asked for.
+// Neither reaches the client.
+func TestFallback_UpstreamErrorsAboutTheGatewayAreNotRelayed(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		primary, backup *counting
+	}{
+		{"401 on every target", status(401), status(401)},
+		{"403 on every target", status(403), status(403)},
+		{"the fallback's 404 after the primary's 503", status(503), status(404)},
+		{"the fallback's 400 after the primary's 429", status(429), status(400)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb := newRedis(t, redisURL(t))
+			gw := serve(t, gateway.New(fallbackConfig(t, serve(t, tc.primary).URL, serve(t, tc.backup).URL, rdb)))
+			user := newUser(t)
+
+			resp := post(t, t.Context(), gw, fallbackStream, user)
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusBadGateway || strings.Contains(string(body), "status 4") || !strings.Contains(string(body), "upstream_unavailable") {
+				t.Fatalf("status %d body %s, want the gateway's own 502 upstream_unavailable", resp.StatusCode, body)
+			}
+			waitCounter(t, rdb, user, 0)
+		})
+	}
 }
 
 func TestFallback_OverheadLeavesOutFailedAttempts(t *testing.T) {

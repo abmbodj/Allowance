@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -64,7 +65,8 @@ type class int
 const (
 	// committed is 2xx headers: relay it, and never attempt again.
 	committed class = iota
-	// final is the client's own error: relay it and charge nothing.
+	// final is the client's own error: relay it and charge nothing. From a fallback it
+	// may be the fallback's own, so the loop moves on instead.
 	final
 	// retry is proven unbilled: no connection, a 5xx, or an auth error.
 	retry
@@ -136,6 +138,10 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, p plan, maxOut i
 		status int
 		header http.Header
 		body   []byte
+		// hidden is an answer about the gateway rather than the client's request: an auth
+		// error on the gateway's own key, or a fallback's client error, which can name the
+		// fallback's model and need not hold for the model the client asked for.
+		hidden bool
 	}
 	s.target, s.index = p[0].target, p[0].index
 targets:
@@ -166,6 +172,12 @@ targets:
 				defer resp.Body.Close()
 				defer timer.Stop()
 				copyResponseHeaders(w.Header(), pl.call.Header(resp.Header))
+				w.Header().Set("X-Allowance-Provider", pl.target.Provider)
+				if pl.target.Model != "" {
+					w.Header().Set("X-Allowance-Model", pl.target.Model)
+				} else {
+					w.Header().Del("X-Allowance-Model")
+				}
 				w.WriteHeader(resp.StatusCode)
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
 				s.out, s.err = relay(w, r, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
@@ -184,11 +196,15 @@ targets:
 				}
 				resp.Body.Close()
 				last.call, last.status, last.header, last.body = pl.call, resp.StatusCode, resp.Header, body
+				last.hidden = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (c == final && pl.index > 0)
 			}
 			timer.Stop()
 			switch c {
 			case final:
-				return g.relayError(w, s, last.call, last.status, last.header, last.body)
+				if !last.hidden {
+					return g.relayError(w, s, last.call, last.status, last.header, last.body)
+				}
+				continue targets
 			case shed:
 				continue targets
 			}
@@ -214,8 +230,11 @@ targets:
 			}
 		}
 	}
-	if last.status > 0 {
+	switch {
+	case last.status > 0 && !last.hidden:
 		return g.relayError(w, s, last.call, last.status, last.header, last.body)
+	case last.status > 0:
+		s.err = fmt.Errorf("upstream answered %d", last.status)
 	}
 	errUpstream.write(w)
 	s.status, s.out = errUpstream.status, outcomeUpstreamUnavailable
