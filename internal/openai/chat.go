@@ -54,6 +54,9 @@ type Chat struct {
 	bodyBytes, imageBytes, images, segments int64
 }
 
+// N is how many choices the client asked for.
+func (c *Chat) N() int64 { return c.n }
+
 // HideUsage reports whether the client must not see the usage chunk the gateway forces.
 func (c *Chat) HideUsage() bool { return c.Stream && !c.IncludeUsage }
 
