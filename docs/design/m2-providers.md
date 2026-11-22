@@ -382,7 +382,7 @@ func New(cfg Config) *Breaker { panic("not implemented") }
 type Result int
 
 const (
-	Success Result = iota // 2xx headers
+	Success Result = iota // served: 2xx headers for a probe, the relayed body otherwise
 	Failure               // connect error, 5xx, auth error, no response, truncation after commit
 	Neutral               // the provider answered sanely: a client 4xx, or a 429
 )
@@ -413,6 +413,15 @@ func (b *Breaker) Block(until time.Time) { panic("not implemented") }
 // Failure counts a failure outside any ticket: a committed stream that broke mid-body.
 // It only counts in Closed; it never reopens a breaker from HalfOpen.
 func (b *Breaker) Failure() { panic("not implemented") }
+
+// Probe is true for the half-open probe. The gateway reports a probe at headers, so the
+// single flight is not held for a whole stream, and every other ticket when its
+// response ends: Success for a full or client-abandoned body, Failure for a truncation.
+func (t Ticket) Probe() bool { panic("not implemented") }
+
+// Ready is true when Allow would grant a ticket now, without taking one. The loop uses it
+// to decide whether a fallback is really available.
+func (b *Breaker) Ready() bool { panic("not implemented") }
 
 // State and Until are for metrics and the 503's Retry-After.
 func (b *Breaker) State() State        { panic("not implemented") }
