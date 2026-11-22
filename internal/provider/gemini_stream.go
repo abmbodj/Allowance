@@ -83,9 +83,9 @@ func (d *geminiDecoder) End() ([]byte, error) {
 	return append(out, d.cw.Done(u, ok)...), nil
 }
 
-// Usage is the last report, once a finishReason showed it final.
+// Usage is the last report from the finishReason chunk on.
 func (d *geminiDecoder) Usage() (budget.Usage, bool) {
-	if !d.done || d.usage == nil {
+	if d.usage == nil {
 		return budget.Usage{}, false
 	}
 	return d.usage.counts()
@@ -138,9 +138,6 @@ func (d *geminiDecoder) event(data []byte) ([]byte, error) {
 		d.cw = openai.NewChunkWriter(r.ResponseID, d.model, d.includeUsage)
 		out = d.cw.Role()
 	}
-	if r.UsageMetadata != nil {
-		d.usage = r.UsageMetadata
-	}
 	finish := ""
 	if len(r.Candidates) == 0 {
 		if r.PromptFeedback.BlockReason == "" {
@@ -167,6 +164,8 @@ func (d *geminiDecoder) event(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("gemini finishReason %q", c.FinishReason)
 		}
 	}
-	d.done = true
+	// An earlier chunk's report undercounts the output, so only the finish chunk's report,
+	// or a later one, is final.
+	d.usage, d.done = r.UsageMetadata, true
 	return append(out, d.cw.Finish(finish)...), nil
 }

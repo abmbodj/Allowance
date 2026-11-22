@@ -41,6 +41,8 @@ func TestGemini_UsageMapping(t *testing.T) {
 		{"no prompt count", `{"candidatesTokenCount":5}`, budget.Usage{}, false},
 		{"more cached than prompt", `{"promptTokenCount":2,"cachedContentTokenCount":3,"candidatesTokenCount":5}`, budget.Usage{}, false},
 		{"tool-use prompt tokens", `{"promptTokenCount":20,"toolUsePromptTokenCount":4,"candidatesTokenCount":5}`, budget.Usage{}, false},
+		// An earlier chunk's report undercounts the output, so only the finish chunk's is final.
+		{"none on the finish chunk", "", budget.Usage{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, u, ok, err := decode(t, provider.GeminiDecoder("gemini-2.5-flash", true, false), geminiStream(tc.usage), 6)
@@ -48,6 +50,10 @@ func TestGemini_UsageMapping(t *testing.T) {
 				t.Fatalf("usage %+v %v, err %v; want %+v %v", u, ok, err, tc.want, tc.ok)
 			}
 		})
+	}
+	// Before the finishReason no report is final, so a cut stream keeps the reservation.
+	if _, u, ok, err := decode(t, provider.GeminiDecoder("m", true, false), gemini(`"Hel"`, "", `{"promptTokenCount":9,"candidatesTokenCount":1}`), 6); err == nil || ok {
+		t.Fatalf("cut before the finishReason: usage %+v %v, err %v; want no usage and an error", u, ok, err)
 	}
 	// A usage report after the finishReason is the final one.
 	late := geminiStream(`{"promptTokenCount":9,"candidatesTokenCount":2}`) + "data: {\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3}}\r\n\r\n"
