@@ -6,16 +6,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/ledger"
+	"github.com/abmbodj/allowance/internal/mockprovider"
 	"github.com/abmbodj/allowance/internal/provider"
 )
 
@@ -113,7 +118,7 @@ func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) 
 	}{
 		{"5xx takes the fallback at once", status(503), 2, 2},
 		{"401 means the gateway's key is bad there", status(401), 2, 2},
-		{"429 takes the fallback at once", status(429, "Retry-After", "30"), 2, 2},
+		{"429 blocks the primary until Retry-After", status(429, "Retry-After", "30"), 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rdb := newRedis(t, redisURL(t))
@@ -262,5 +267,148 @@ func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {
 	}
 	if body := <-backup.bodies; body["model"] != "mini-b" {
 		t.Fatalf("backup got model %v", body["model"])
+	}
+}
+
+func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	primary, backup := status(503), status(503)
+	cfg := fallbackConfig(t, serve(t, primary).URL, serve(t, backup).URL, rdb)
+	cfg.Resilience.Breaker.Failures = 1
+	gw := serve(t, gateway.New(cfg))
+	user := newUser(t)
+
+	if resp := post(t, t.Context(), gw, fallbackStream, user); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want the backup's 503 relayed", resp.StatusCode)
+	}
+	calls := primary.calls.Load() + backup.calls.Load()
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "10" || decodeError(t, resp).Error.Code != "providers_unavailable" {
+		t.Fatalf("status %d Retry-After %q, want 503 providers_unavailable after 10s", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if got := primary.calls.Load() + backup.calls.Load(); got != calls {
+		t.Fatalf("%d attempts while every breaker was open", got-calls)
+	}
+	waitCounter(t, rdb, user, 0)
+}
+
+// TestFallback_KillPrimary kills the primary mid-run, as a dead process looks: in-flight
+// streams break and new dials are refused. Requests keep succeeding through the backup,
+// and the ledger and Redis agree on every charge.
+func TestFallback_KillPrimary(t *testing.T) {
+	ctx := context.Background()
+	dbURL := migratedPostgres(t)
+	rdb := newRedis(t, redisURL(t))
+	mock := mockprovider.Config{Chunks: 8, ChunkDelay: 5 * time.Millisecond}
+	primary := httptest.NewServer(mockprovider.New(mock))
+	t.Cleanup(primary.Close)
+	cfg := fallbackConfig(t, primary.URL, serve(t, mockprovider.New(mock)).URL, rdb)
+	cfg.Metrics = prometheus.NewRegistry()
+	w, err := ledger.Open(ctx, dbURL, cfg.Metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Ledger = w
+	gw := gateway.New(cfg)
+	srv := serve(t, gw)
+
+	type result struct {
+		start, end time.Time
+		status     int
+		err        error
+	}
+	const workers, run, killAt = 16, 2 * time.Second, 700 * time.Millisecond
+	var (
+		mu      sync.Mutex
+		results []result
+		users   []string
+		wg      sync.WaitGroup
+	)
+	begin := time.Now()
+	for i := range workers {
+		user := fmt.Sprintf("kill-%d-%d", i, begin.UnixNano())
+		users = append(users, user)
+		wg.Go(func() {
+			for time.Since(begin) < run {
+				r := result{start: time.Now()}
+				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(fallbackStream))
+				req.Header.Set("Authorization", "Bearer "+appKey)
+				req.Header.Set("X-End-User-ID", user)
+				resp, err := http.DefaultClient.Do(req)
+				if r.err = err; err == nil {
+					r.status = resp.StatusCode
+					_, r.err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+				}
+				r.end = time.Now()
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
+			}
+		})
+	}
+	time.Sleep(killAt)
+	killed := time.Now()
+	primary.CloseClientConnections()
+	primary.Close()
+	wg.Wait()
+
+	// A stale pooled connection can still take a write right at the kill, so requests
+	// count as after it once the client side has seen the connections close.
+	after := killed.Add(50 * time.Millisecond)
+	var ok, total, afterKill, inFlight int
+	for _, r := range results {
+		total++
+		good := r.err == nil && r.status == http.StatusOK
+		if good {
+			ok++
+		}
+		switch {
+		case r.start.After(after):
+			afterKill++
+			if !good {
+				t.Errorf("request started %v after the kill: status %d, err %v", r.start.Sub(killed), r.status, r.err)
+			}
+		case r.end.After(killed):
+			inFlight++
+			if !good && r.err == nil && r.status != http.StatusGatewayTimeout {
+				t.Errorf("request in flight at the kill: status %d, want ok, a broken stream or 504", r.status)
+			}
+		}
+	}
+	if afterKill == 0 {
+		t.Fatal("no request started after the kill")
+	}
+	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", total, afterKill, inFlight, 100*float64(ok)/float64(total))
+
+	if err := gw.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := w.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var rows, over, overran int
+	if err := conn.QueryRow(ctx, `select count(*), count(*) filter (where charged_nanos > reserved_nanos), count(*) filter (where settle <> 'settled')
+from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &overran); err != nil {
+		t.Fatal(err)
+	}
+	if rows != total || over != 0 || overran != 0 {
+		t.Fatalf("%d ledger rows for %d requests, %d charged above their reservation, %d not settled cleanly", rows, total, over, overran)
+	}
+	for _, user := range users {
+		var charged int64
+		if err := conn.QueryRow(ctx, `select coalesce(sum(charged_nanos), 0) from allowance.requests where end_user = $1`, user).Scan(&charged); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := dayCounter(t, rdb, "riven", map[string]string{"X-End-User-ID": user}); got != charged {
+			t.Errorf("user %s: Redis day counter %d, ledger charged %d", user, got, charged)
+		}
 	}
 }

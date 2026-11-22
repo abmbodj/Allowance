@@ -125,8 +125,10 @@ gw := newTestGateway(t, gateway.Config{
 results := runLoad(t, gw, 32 /*workers*/, 3*time.Second, func(elapsed time.Duration) {
     if elapsed > time.Second { killOnce(primary) }         // CloseClientConnections, then Close
 })
-// Every request that started after the kill succeeded, through anthropic.
-// Requests in flight at the kill either succeeded or ended committed-and-truncated (charged Reserved).
+// Every request that started 50ms or more after the kill succeeded, through anthropic. The grace
+// covers a pooled connection the kill has not yet reset.
+// Requests in flight at the kill either succeeded, ended committed-and-truncated, or got 504
+// upstream_no_response (both charged Reserved).
 // OpenAI attempts after the kill <= breaker threshold + probes.
 // sum(ledger.charged_nanos) == Redis day counter; no row settled "overran"; served rows priced at their model.
 t.Logf("success ratio during outage: %.2f%%", results.okRatio()*100)  // the resume number
@@ -684,7 +686,7 @@ Each PR passes CI alone (gofmt, vet, `go test -race`), changes behavior in one d
 2. **breaker package** (~220). Pure, injected clock. Tests cover the threshold, a probe's single-flight, cooldown doubling, Block, and stale tickets.
 3. **provider package with the OpenAI adapter; gateway relays through Decoder** (~300). `Config.Providers` replaces `UpstreamBaseURL`/`UpstreamKey`, `main` reads the env, and `forward` becomes `relay`. Still one attempt, so behavior does not change. Existing gateway tests pass with an edited config literal.
 4. **attempt loop** (~400, built as three PRs: plan and reservation, the loop with `upstream_no_response` and migration 0002, then breakers and the kill-primary test). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
-5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
+5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test lands in PR 4 with its ledger and Redis agreement assertions, and gains the bound on OpenAI attempts after the kill here, from `allowance_attempts_total`.
 6. **openai.Prompt, ChunkWriter, Aggregate** (~300). Typed prompt decoding and the shared OpenAI chunk encoder and aggregator, tested against the existing mock's OpenAI stream.
 7. **Anthropic adapter and mock** (~400). Prepare (allowlist and translation), the SSE decoder, usage mapping, and the mock's `/v1/messages`. Table tests for every ineligible feature.
 8. **Gemini adapter and mock** (~380). The same shape.

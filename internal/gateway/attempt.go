@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/abmbodj/allowance/internal/breaker"
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/openai"
 	"github.com/abmbodj/allowance/internal/provider"
@@ -34,6 +35,7 @@ type Resilience struct {
 	MaxAttempts int
 	// TriesPerTarget defaults to 2.
 	TriesPerTarget int
+	Breaker        breaker.Config
 }
 
 func (r Resilience) withDefaults() Resilience {
@@ -71,7 +73,7 @@ const (
 	final
 	// retry is proven unbilled: no connection, a 5xx, or an auth error.
 	retry
-	// shed is a 429: proven unbilled. Take the next target without waiting.
+	// shed is a 429: proven unbilled. Block the endpoint and take the next target.
 	shed
 	// noResponse means the request was written and no headers came: it may be billed, so
 	// the loop stops.
@@ -133,7 +135,7 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, p plan, maxOut i
 	if stream {
 		timeout = res.StreamHeaderTimeout
 	}
-	first := time.Now()
+	first, allOpen := time.Now(), true
 	var last struct {
 		call   provider.Call
 		status int
@@ -147,6 +149,7 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, p plan, maxOut i
 	s.target, s.index = p[0].target, p[0].index
 targets:
 	for i, pl := range p {
+		br := g.breakers[pl.target.Provider]
 		for try := range res.TriesPerTarget {
 			if s.attempts == res.MaxAttempts || (s.attempts > 0 && time.Since(first) > res.RetryWindow) {
 				break targets
@@ -155,6 +158,11 @@ targets:
 				s.out = outcomeClientGone
 				return s
 			}
+			ticket, ok := br.Allow()
+			if !ok {
+				break
+			}
+			allOpen = false
 			s.attempts++
 			s.target, s.index = pl.target, pl.index
 			t.upstreamReq = time.Now()
@@ -170,6 +178,7 @@ targets:
 			}
 			switch c {
 			case committed:
+				ticket.Report(breaker.Success)
 				defer resp.Body.Close()
 				defer timer.Stop()
 				copyResponseHeaders(w.Header(), pl.call.Header(resp.Header))
@@ -182,9 +191,13 @@ targets:
 				w.WriteHeader(resp.StatusCode)
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
 				s.out, s.err = relay(w, r, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
+				if s.out == outcomeUpstreamTruncated {
+					br.Failure()
+				}
 				return s
 			case noResponse:
 				timer.Stop()
+				ticket.Report(breaker.Failure)
 				errNoResponse.write(w)
 				s.status, s.out, s.err = errNoResponse.status, outcomeUpstreamNoResponse, err
 				return s
@@ -202,13 +215,17 @@ targets:
 			timer.Stop()
 			switch c {
 			case final:
+				ticket.Report(breaker.Neutral)
 				if !last.hidden {
 					return g.relayError(w, s, last.call, last.status, last.header, last.body)
 				}
 				continue targets
 			case shed:
+				ticket.Report(breaker.Neutral)
+				br.Block(time.Now().Add(max(retryAfter(resp.Header, time.Now()), time.Second)))
 				continue targets
 			}
+			ticket.Report(breaker.Failure)
 			s.err = err
 			if i < len(p)-1 {
 				// A connect error is most often a stale pooled connection, and the primary
@@ -232,6 +249,17 @@ targets:
 		}
 	}
 	switch {
+	case allOpen:
+		var wait time.Duration
+		for i, pl := range p {
+			if d := time.Until(g.breakers[pl.target.Provider].Until()); i == 0 || d < wait {
+				wait = d
+			}
+		}
+		setRetryAfter(w, max(wait, time.Second))
+		errProvidersUnavailable.write(w)
+		s.attempts, s.status, s.out = 0, errProvidersUnavailable.status, outcomeUpstreamUnavailable
+		return s
 	case last.status > 0 && !last.hidden:
 		return g.relayError(w, s, last.call, last.status, last.header, last.body)
 	case last.status > 0:
