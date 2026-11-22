@@ -17,6 +17,8 @@ type Config struct {
 	// CacheRead and CacheWrite are prompt tokens the Anthropic route reports as cache reads
 	// and writes, capped by the prompt.
 	CacheRead, CacheWrite int
+	// Thoughts are thinking tokens the Gemini route reports apart from its output.
+	Thoughts int
 }
 
 type chatRequest struct {
@@ -88,6 +90,9 @@ func New(cfg Config) http.Handler {
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		messages(cfg, w, r)
+	})
+	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
+		generate(cfg, w, r)
 	})
 	return mux
 }
