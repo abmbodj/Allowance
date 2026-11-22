@@ -158,8 +158,8 @@ func ParseChat(body []byte) (*Chat, error) {
 	for _, k := range []string{"max_tokens", "max_completion_tokens"} {
 		var v int64
 		if o.get(k, &v) {
-			if v < 0 {
-				return nil, invalid(k, "must be at least 0")
+			if v < 1 {
+				return nil, invalid(k, "must be at least 1")
 			}
 			c.maxOut = &v
 		}

@@ -28,11 +28,11 @@ func prepare(t *testing.T, e provider.Endpoint, body, model string) (provider.Ca
 
 func TestAnthropic_TranslatesTheRequest(t *testing.T) {
 	body := `{"model":"gpt-5.4-mini","messages":[` +
-		`{"role":"system","content":"be brief"},{"role":"developer","content":[{"type":"text","text":"no lists"}]},` +
+		`{"role":"system","content":"be brief"},{"role":"developer","content":[{"type":"text","text":"no lists"},{"type":"text","text":" "}]},{"role":"system","content":""},` +
 		`{"role":"user","content":[{"type":"text","text":"what is it?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},` +
 		`{"type":"image_url","image_url":{"url":"https://example.test/a.jpg"}}]},` +
-		`{"role":"assistant","content":"a cat"},{"role":"user","content":"sure?"}],` +
-		`"max_tokens":500,"temperature":0.7,"top_p":0.9,"stop":"END","n":1,"user":"u-1"}`
+		`{"role":"assistant","content":"a cat"},{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"sure?"}]}],` +
+		`"max_tokens":500,"temperature":0.7,"stop":"END","n":1,"user":"u-1","stream":true,"stream_options":{"include_usage":true}}`
 	call, err := prepare(t, anthropicEndpoint, body, "claude-haiku-4-5")
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestAnthropic_TranslatesTheRequest(t *testing.T) {
   {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},
   {"type":"image","source":{"type":"url","url":"https://example.test/a.jpg"}}]},
  {"role":"assistant","content":[{"type":"text","text":"a cat"}]},{"role":"user","content":[{"type":"text","text":"sure?"}]}],
-"temperature":0.7,"top_p":0.9,"stop_sequences":["END"]}`), &want)
+"temperature":0.7,"stop_sequences":["END"]}`), &want)
 	if got := readBody(t, req); !reflect.DeepEqual(got, want) {
 		t.Fatalf("body\n%v\nwant\n%v", got, want)
 	}
@@ -79,6 +79,13 @@ func TestAnthropic_RefusesWhatItCannotServe(t *testing.T) {
 		{"tool message", `{"model":"m","messages":[` + user + `,{"role":"tool","tool_call_id":"c","content":"1"}]}`, "messages[1].role"},
 		{"system after the conversation began", `{"model":"m","messages":[` + user + `,{"role":"system","content":"x"}]}`, "messages[1].role"},
 		{"image in a system message", `{"model":"m","messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]},` + user + `]}`, "messages[0].content[0]"},
+		// Claude 4.5 models refuse both together.
+		{"temperature with top_p", with(`"temperature":0.5,"top_p":0.9`), "top_p"},
+		// Anthropic continues a final assistant message as a prefill, where OpenAI answers it.
+		{"a final assistant message", `{"model":"m","messages":[` + user + `,{"role":"assistant","content":"a"}]}`, "messages[1].role"},
+		{"no message besides the system prompt", `{"model":"m","messages":[{"role":"system","content":"x"}]}`, "messages"},
+		{"a message with no text", `{"model":"m","messages":[{"role":"user","content":" "},` + user + `]}`, "messages[0].content"},
+		{"a stream option it does not know", with(`"stream":true,"stream_options":{"include_usage":true,"include_obfuscation":false}`), "stream_options"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call, err := prepare(t, anthropicEndpoint, tc.body, "claude-haiku-4-5")

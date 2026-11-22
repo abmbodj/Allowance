@@ -22,6 +22,39 @@ func refuse(param, provider string) error {
 	return &openai.Error{Code: openai.CodeUnsupported, Param: param, Message: fmt.Sprintf("'%s' is not supported by this gateway: %s can't serve it.", param, provider)}
 }
 
+// checkConversation refuses what a translating provider would serve differently from
+// OpenAI, and drops text parts with no text, which carry no meaning and which Anthropic
+// and Gemini reject. A message left with no parts, a conversation with no message besides
+// the system prompt, and a final assistant message, which Anthropic and Gemini continue
+// as a prefill where OpenAI answers it, are refused, as is a stream option the adapter
+// has no translation for.
+func checkConversation(chat *openai.Chat, p *openai.Prompt, provider string) error {
+	for _, k := range chat.StreamOptions() {
+		if k != "include_usage" {
+			return refuse("stream_options", provider)
+		}
+	}
+	turns := 0
+	for i := range p.Messages {
+		m := &p.Messages[i]
+		m.Parts = slices.DeleteFunc(m.Parts, func(part openai.Part) bool { return part.Image == nil && strings.TrimSpace(part.Text) == "" })
+		if m.Role == "system" || m.Role == "developer" {
+			continue
+		}
+		param := fmt.Sprintf("messages[%d]", i)
+		if len(m.Parts) == 0 {
+			return refuse(param+".content", provider)
+		}
+		if turns++; i == len(p.Messages)-1 && m.Role == "assistant" {
+			return refuse(param+".role", provider)
+		}
+	}
+	if turns == 0 {
+		return refuse("messages", provider)
+	}
+	return nil
+}
+
 type anthropic struct{ e Endpoint }
 
 type anthropicRequest struct {
@@ -66,8 +99,15 @@ func (a anthropic) Prepare(chat *openai.Chat, model string) (Call, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkConversation(chat, &p, "anthropic"); err != nil {
+		return nil, err
+	}
 	if p.Temperature != nil && *p.Temperature > 1 {
 		return nil, refuse("temperature", "anthropic")
+	}
+	// Claude 4.5 models refuse temperature and top_p together.
+	if p.Temperature != nil && p.TopP != nil {
+		return nil, refuse("top_p", "anthropic")
 	}
 	if len(p.Stop) > 4 {
 		return nil, refuse("stop", "anthropic")

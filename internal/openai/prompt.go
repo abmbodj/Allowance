@@ -57,6 +57,21 @@ func (c *Chat) Fields() []string {
 	return keys
 }
 
+// StreamOptions lists the keys of stream_options that are present and not null.
+func (c *Chat) StreamOptions() []string {
+	keys, fields, err := object(c.fields["stream_options"])
+	if err != nil {
+		return nil
+	}
+	var present []string
+	for _, k := range keys {
+		if !isNull(fields[k]) {
+			present = append(present, k)
+		}
+	}
+	return present
+}
+
 // cannot is a request part Prompt has no field for.
 func cannot(param string) *Error {
 	return unsupported(param, "it can't be translated for this provider")

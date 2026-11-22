@@ -113,6 +113,8 @@ func TestParseChat_Rejects(t *testing.T) {
 		{"model not a string", `{"model":5,` + msg + `}`, CodeInvalid, "model"},
 		{"no messages", `{"model":"m","messages":[]}`, CodeInvalid, "messages"},
 		{"negative max_tokens", `{"model":"m",` + msg + `,"max_tokens":-1}`, CodeInvalid, "max_tokens"},
+		// No provider answers with no output: Anthropic refuses it and Gemini may read 0 as no limit.
+		{"zero max_completion_tokens", `{"model":"m",` + msg + `,"max_completion_tokens":0}`, CodeInvalid, "max_completion_tokens"},
 		{"fractional max_completion_tokens", `{"model":"m",` + msg + `,"max_completion_tokens":1.5}`, CodeInvalid, "max_completion_tokens"},
 		{"zero n", `{"model":"m",` + msg + `,"n":0}`, CodeInvalid, "n"},
 		{"stream not a bool", `{"model":"m",` + msg + `,"stream":"yes"}`, CodeInvalid, "stream"},
