@@ -57,7 +57,19 @@ const (
 
 var small = Demand{Model: "small", InputTokens: 100}
 
-var noon = time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+// noon is today at 12:00 UTC. Period keys expire on real time, so a fixed past date
+// would make Redis drop every counter on creation.
+var noon = func() time.Time {
+	n := time.Now().UTC()
+	return time.Date(n.Year(), n.Month(), n.Day(), 12, 0, 0, 0, time.UTC)
+}()
+
+var (
+	today      = "d:" + noon.Format(time.DateOnly)
+	thisMonth  = "m:" + noon.Format("2006-01")
+	monthStart = time.Date(noon.Year(), noon.Month(), 1, 0, 0, 0, 0, time.UTC)
+	nextMonth  = monthStart.AddDate(0, 1, 0)
+)
 
 var container struct {
 	once sync.Once
@@ -156,7 +168,7 @@ func TestContention_100ParallelAtEdge(t *testing.T) {
 		budgets = append(budgets, newBudget(t, newClient(t), redisPolicyHead, clock))
 	}
 	acct := account(t, "riven")
-	dayKey := docKey(acct, "d:2026-11-17")
+	dayKey := docKey(acct, today)
 	reader := newClient(t)
 
 	var peak int64
@@ -237,7 +249,7 @@ func TestContention_100ParallelAtEdge(t *testing.T) {
 	if got := counter(t, reader, dayKey); got != want {
 		t.Fatalf("day counter after settling %d, want the sum of actual costs %d", got, want)
 	}
-	if got := counter(t, reader, docKey(acct, "m:2026-11")); got != want {
+	if got := counter(t, reader, docKey(acct, thisMonth)); got != want {
 		t.Fatalf("month counter after settling %d, want %d", got, want)
 	}
 }
@@ -249,14 +261,14 @@ func TestSettle(t *testing.T) {
 	settled := func(t *testing.T, c Charge) (int64, Receipt) {
 		acct := account(t, "riven")
 		rec := mustAdmit(t, b, acct, small).Settle(ctx, c)
-		return counter(t, rdb, docKey(acct, "d:2026-11-17")), rec
+		return counter(t, rdb, docKey(acct, today)), rec
 	}
 
 	t.Run("actual, then repeats return the first charge and change nothing", func(t *testing.T) {
 		acct := account(t, "riven")
 		h := mustAdmit(t, b, acct, small)
 		rec := h.Settle(ctx, Actual(Usage{Output: 10}))
-		want := Receipt{HoldID: h.ID(), Tier: "free", Month: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		want := Receipt{HoldID: h.ID(), Tier: "free", Month: monthStart,
 			Reserved: freeAmount, Usage: &Usage{Output: 10}, Cost: 20_000, Charged: 20_000, Result: Settled}
 		if rec.Usage == nil || *rec.Usage != *want.Usage {
 			t.Fatalf("receipt usage %v, want %v", rec.Usage, want.Usage)
@@ -275,7 +287,7 @@ func TestSettle(t *testing.T) {
 			if rec := h.Settle(ctx, c); rec.Result != Settled || rec.Charged != 20_000 {
 				t.Fatalf("repeat settle %+v, want the first settle's result and charge 20000", rec)
 			}
-			if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 20_000 {
+			if got := counter(t, rdb, docKey(acct, today)); got != 20_000 {
 				t.Fatalf("day counter %d after %+v, want the first settle's 20000", got, c)
 			}
 		}
@@ -318,7 +330,7 @@ func TestSettle(t *testing.T) {
 		if rec := h.Settle(ctx, Nothing()); rec.Result != Expired || rec.Charged != freeAmount {
 			t.Fatalf("receipt %+v, want expired with the full reservation", rec)
 		}
-		if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+		if got := counter(t, rdb, docKey(acct, today)); got != freeAmount {
 			t.Fatalf("counter %d, want the full reservation %d", got, freeAmount)
 		}
 	})
@@ -384,7 +396,7 @@ func TestSetTier(t *testing.T) {
 			t.Fatalf("max output %d, want pro's default 500", h.MaxOutputTokens())
 		}
 		mustAdmit(t, b, acct, Demand{Model: "big"})
-		if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 5000*1000+500*2000+500*20_000 {
+		if got := counter(t, rdb, docKey(acct, today)); got != 5000*1000+500*2000+500*20_000 {
 			t.Fatalf("day counter %d, want both pro reservations", got)
 		}
 	})
@@ -424,21 +436,21 @@ func TestRate_BurstThenOneSlotPerInterval(t *testing.T) {
 func TestSettle_AcrossMidnightUsesTheAdmissionPeriod(t *testing.T) {
 	ctx := context.Background()
 	rdb := newClient(t)
-	clock := clockAt(time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC))
+	clock := clockAt(nextMonth.Add(-time.Second))
 	b := newBudget(t, rdb, redisPolicyHead, clock)
 	acct := account(t, "riven")
 
 	h := mustAdmit(t, b, acct, small)
-	clock.set(time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC))
-	if rec := h.Settle(ctx, Actual(Usage{Output: 7})); rec.Result != Settled || !rec.Month.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
+	clock.set(nextMonth.Add(5 * time.Second))
+	if rec := h.Settle(ctx, Actual(Usage{Output: 7})); rec.Result != Settled || !rec.Month.Equal(monthStart) {
 		t.Fatalf("receipt %+v, want settled to November", rec)
 	}
-	for _, key := range []string{"d:2026-11-30", "m:2026-11"} {
+	for _, key := range []string{"d:" + nextMonth.AddDate(0, 0, -1).Format(time.DateOnly), thisMonth} {
 		if got := counter(t, rdb, docKey(acct, key)); got != 14_000 {
 			t.Fatalf("%s %d, want the actual cost 14000", key, got)
 		}
 	}
-	for _, key := range []string{"d:2026-12-01", "m:2026-12"} {
+	for _, key := range []string{"d:" + nextMonth.Format(time.DateOnly), "m:" + nextMonth.Format("2006-01")} {
 		if n, _ := rdb.Exists(ctx, docKey(acct, key)).Result(); n != 0 {
 			t.Fatalf("%s exists, want the settle to leave the new period alone", key)
 		}
@@ -457,11 +469,11 @@ func TestAdmit_RetryAfterAmbiguousFailureChargesOnce(t *testing.T) {
 	if evals.Load() != 2 {
 		t.Fatalf("reserve succeeded %d times in Redis, want the ambiguous attempt and one retry", evals.Load())
 	}
-	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+	if got := counter(t, rdb, docKey(acct, today)); got != freeAmount {
 		t.Fatalf("day counter %d, want one reservation %d", got, freeAmount)
 	}
 	mustAdmit(t, b, acct, small)
-	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != 2*freeAmount {
+	if got := counter(t, rdb, docKey(acct, today)); got != 2*freeAmount {
 		t.Fatalf("day counter %d, want a second hold to charge again", got)
 	}
 }
@@ -514,7 +526,7 @@ func TestSettle_RetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
 	if evals.Load() != 2 {
 		t.Fatalf("settle ran %d times in Redis, want the lost attempt and one retry", evals.Load())
 	}
-	day := counter(t, rdb, docKey(acct, "d:2026-11-17"))
+	day := counter(t, rdb, docKey(acct, today))
 	if rec.Result != Overran || rec.Charged != 2_000_000 || Nanos(day) != rec.Charged {
 		t.Fatalf("receipt %+v with day counter %d, want overran charging what the counter kept, 2000000", rec, day)
 	}
@@ -566,7 +578,7 @@ func TestSettle_DriverRetryAfterLostReplyReturnsTheFirstResult(t *testing.T) {
 	if !dropped.Load() {
 		t.Fatal("the reply was never dropped, so the test proved nothing")
 	}
-	day := counter(t, rdb, docKey(acct, "d:2026-11-17"))
+	day := counter(t, rdb, docKey(acct, today))
 	if rec.Result != Settled || rec.Charged != 20_000 || Nanos(day) != rec.Charged || rec.Err != nil {
 		t.Fatalf("receipt %+v with day counter %d, want settled charging what the counter kept, 20000", rec, day)
 	}
@@ -597,7 +609,7 @@ func TestAdmit_ReplayAfterTierPushKeepsTheFirstTierAndAmount(t *testing.T) {
 	if rec.Tier != "free" || rec.Reserved != freeAmount || rec.Charged != freeAmount {
 		t.Fatalf("receipt %+v, want free tier reserving %d", rec, freeAmount)
 	}
-	if got := counter(t, rdb, docKey(acct, "d:2026-11-17")); got != freeAmount {
+	if got := counter(t, rdb, docKey(acct, today)); got != freeAmount {
 		t.Fatalf("day counter %d, want the one reservation %d", got, freeAmount)
 	}
 }
