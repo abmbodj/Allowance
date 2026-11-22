@@ -147,6 +147,7 @@ var endpoints = []struct {
 }{
 	{"openai", "OPENAI", provider.OpenAI, "https://api.openai.com"},
 	{"anthropic", "ANTHROPIC", provider.Anthropic, "https://api.anthropic.com"},
+	{"gemini", "GEMINI", provider.Gemini, "https://generativelanguage.googleapis.com"},
 }
 
 func loadConfig(getenv func(string) string) (string, gateway.Config, error) {

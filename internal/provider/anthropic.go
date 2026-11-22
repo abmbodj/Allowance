@@ -191,6 +191,8 @@ func translatedHeader(upstream http.Header, stream bool) http.Header {
 // ErrorBody rewrites Anthropic's {"type":"error","error":{...}} as OpenAI's error shape.
 func (c anthropicCall) StreamsUpstream() bool { return true }
 
+func (c anthropicCall) KeyRejected(int, []byte) bool { return false }
+
 func (c anthropicCall) ErrorBody(status int, body []byte) []byte {
 	var e struct {
 		Error struct{ Type, Message string }

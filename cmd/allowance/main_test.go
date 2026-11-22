@@ -134,7 +134,7 @@ func TestLoadConfigBaseURL(t *testing.T) {
 	}
 }
 
-func TestLoadConfigConfiguresAnthropicOnlyWithAKey(t *testing.T) {
+func TestLoadConfigConfiguresTranslatedProvidersOnlyWithAKey(t *testing.T) {
 	env := map[string]string{"OPENAI_API_KEY": "sk", "GATEWAY_APP_KEYS": "riven:k1"}
 	getenv := func(k string) string { return env[k] }
 	if _, cfg, err := loadConfig(getenv); err != nil || len(cfg.Providers) != 1 {
@@ -144,6 +144,11 @@ func TestLoadConfigConfiguresAnthropicOnlyWithAKey(t *testing.T) {
 	_, cfg, err := loadConfig(getenv)
 	if want := (provider.Endpoint{Kind: provider.Anthropic, BaseURL: "https://api.anthropic.com", Key: "sk-ant"}); err != nil || cfg.Providers["anthropic"] != want {
 		t.Fatalf("anthropic %+v, err %v; want %+v", cfg.Providers["anthropic"], err, want)
+	}
+	env["GEMINI_API_KEY"] = "g-key"
+	_, cfg, err = loadConfig(getenv)
+	if want := (provider.Endpoint{Kind: provider.Gemini, BaseURL: "https://generativelanguage.googleapis.com", Key: "g-key"}); err != nil || cfg.Providers["gemini"] != want {
+		t.Fatalf("gemini %+v, err %v; want %+v", cfg.Providers["gemini"], err, want)
 	}
 	env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com/v1"
 	if _, _, err := loadConfig(getenv); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_BASE_URL") {
