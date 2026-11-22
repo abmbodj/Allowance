@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +74,35 @@ func TestServe_HeadersAsTheHeaderTimerFiresAreNoResponse(t *testing.T) {
 	}
 }
 
+// Once request bytes went out, an attempt the transport cannot vouch for is charged and
+// never retried, so a request is billed at most once.
+func TestServe_AnAttemptThatMayHaveBeenSentIsNeverRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rt   roundTrip
+	}{
+		// HTTP/2 RoundTrip returns on cancel without waiting for its writer to report.
+		{"the timer fired before WroteRequest was reported", func(r *http.Request) (*http.Response, error) {
+			wroteHeaders(r)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}},
+		{"a later failed write after a complete one", func(r *http.Request) (*http.Response, error) {
+			wroteHeaders(r)
+			wroteRequest(r, nil)
+			wroteRequest(r, errors.New("broken pipe"))
+			return nil, errors.New("connection reset")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, s, calls := serveVia(t, Resilience{StreamHeaderTimeout: 20 * time.Millisecond}, tc.rt)
+			if w.Code != http.StatusGatewayTimeout || s.out != outcomeUpstreamNoResponse || calls != 1 {
+				t.Fatalf("status %d outcome %s after %d attempts, want one attempt ending 504 upstream_no_response", w.Code, s.out, calls)
+			}
+		})
+	}
+}
+
 // Only retry and shed lead to another attempt, and both are proven unbilled: nothing was
 // written, or the provider answered with an error status.
 func TestClassify(t *testing.T) {
@@ -88,6 +118,10 @@ func TestClassify(t *testing.T) {
 		{"dial refused", false, nil, broken, retry},
 		{"written, then the connection broke", true, nil, broken, noResponse},
 		{"written, then the header timer fired", true, nil, errors.New("context canceled"), noResponse},
+		// net/http's own word that the server had closed the pooled connection before the
+		// request, so it never read it. Go does not replay a POST on that error.
+		{"written to a connection the server had closed while idle", true, nil,
+			&url.Error{Op: "Post", URL: "http://upstream.test", Err: errors.New("http: server closed idle connection")}, retry},
 		{"2xx", true, status(200), nil, committed},
 		{"429", true, status(429), nil, shed},
 		{"500", true, status(500), nil, retry},

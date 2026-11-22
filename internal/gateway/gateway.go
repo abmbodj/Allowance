@@ -127,6 +127,12 @@ func newTransport() *http.Transport {
 	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	t.TLSHandshakeTimeout = 10 * time.Second
 	t.MaxIdleConnsPerHost = 256
+	// Below the 60s idle timeout common to load balancers, so the gateway drops a pooled
+	// connection before the server does. A write that races the server's close and fails
+	// as a reset, not as a closed idle connection, is still charged as possibly billed.
+	// Never set Idempotency-Key: net/http would then replay a written POST below the
+	// attempt loop, which could bill it twice.
+	t.IdleConnTimeout = 30 * time.Second
 	return t
 }
 

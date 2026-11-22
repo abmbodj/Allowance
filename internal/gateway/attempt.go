@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -76,7 +77,7 @@ const (
 
 func classify(wrote bool, resp *http.Response, err error) class {
 	switch {
-	case err != nil && wrote:
+	case err != nil && wrote && !closedIdle(err):
 		return noResponse
 	case err != nil:
 		return retry
@@ -88,6 +89,13 @@ func classify(wrote bool, resp *http.Response, err error) class {
 		return retry
 	}
 	return final
+}
+
+// closedIdle is net/http's error for a pooled connection the server closed before the
+// request was sent, so the server never read it. net/http does not replay a POST on it,
+// and the error is unexported, so it is matched by its text.
+func closedIdle(err error) bool {
+	return strings.Contains(err.Error(), "http: server closed idle connection")
 }
 
 // retryAfter parses Retry-After as seconds or an HTTP date, capped at a minute. It is 0
@@ -216,10 +224,16 @@ targets:
 func (g *Gateway) do(ctx context.Context, call provider.Call, accept string, maxOut int64, timeout time.Duration) (*http.Response, bool, *time.Timer, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(timeout, cancel)
-	var wrote atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
-		wrote.Store(i.Err == nil)
-	}})
+	// wrote never goes back to false: a failed internal retry does not unsend a request.
+	var began, wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { began.Store(true) },
+		WroteRequest: func(i httptrace.WroteRequestInfo) {
+			if i.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	})
 	req, err := call.NewRequest(ctx, maxOut)
 	if err != nil {
 		return nil, false, timer, err
@@ -230,7 +244,9 @@ func (g *Gateway) do(ctx context.Context, call provider.Call, accept string, max
 		req.Header.Set("Accept", accept)
 	}
 	resp, err := g.client.Do(req)
-	return resp, wrote.Load(), timer, err
+	// A cancel can end an HTTP/2 RoundTrip before WroteRequest reports a request that went
+	// out, so once the headers were sent a fired timer counts the request as written.
+	return resp, wrote.Load() || (err != nil && ctx.Err() != nil && began.Load()), timer, err
 }
 
 // relayError sends the client an upstream's error answer, which charges nothing.
