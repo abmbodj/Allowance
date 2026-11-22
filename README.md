@@ -52,4 +52,12 @@ open http://localhost:3000/d/allowance   # admin / admin
 
 On SIGTERM the gateway drains requests (up to 30s), waits for their settles (15s) and flushes the ledger (10s), 55s in all. Give the process a stop grace period of at least 60s wherever you run it: `deploy/compose.yaml` sets `stop_grace_period: 60s`, and Kubernetes needs `terminationGracePeriodSeconds: 60`. The 10s Docker and 30s Kubernetes defaults kill it mid-drain, and the holds still open expire charged in full.
 
+Postgres applies the migrations only to an empty volume. After pulling a new migration, apply it to the running stack before rebuilding the gateway, which refuses a schema without it:
+
+```sh
+docker compose -f deploy/compose.yaml exec -T postgres psql -U allowance -d allowance < internal/ledger/migrations/0003_routes.sql
+```
+
+0003 is safe to apply while the old gateway runs: its rows still land, with provider `openai` and a null route. Its two backfill updates rewrite every existing row in one statement each. On a large table, skip them and run them in batches afterward, for example `update allowance.requests set route = model where id in (select id from allowance.requests where route is null limit 10000)` until it updates nothing, and the same for `cache_write_input_tokens`.
+
 The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).

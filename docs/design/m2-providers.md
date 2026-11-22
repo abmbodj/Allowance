@@ -660,6 +660,16 @@ alter table allowance.requests alter column route set not null, alter column pro
 
 `Row` gains `Route`, `Provider`, `Attempts`, `TargetIndex`. `model` keeps its meaning of "the model whose price this row is charged at", which M4's queries already assume. One row per request still, keyed by the hold id, so `on conflict do nothing` stays the idempotency rule. The row records only the one billable attempt. Unbilled attempts show up in `attempts` and in `allowance_attempts_total`.
 
+As built (PR 5), four changes from the sketch above:
+
+- 0003 is safe while the pre-0003 gateway still inserts, because that gateway runs until it is replaced and its rows would otherwise fail `not null` and be dropped as poison. `route` stays nullable (old rows read it as `coalesce(route, model)`), `provider` defaults to `openai`, and every check is added `not valid` and then validated, as 0002 does. `attempts` is checked only `>= 0`, because its upper bound is `Resilience.MaxAttempts`, a setting the schema should not restate. The README says how to batch the backfill on a large table.
+
+- 0003 also adds `cache_write_input_tokens bigint check (>= 0)`, so a row keeps every count settle priced once Anthropic reports cache writes (`budget.Usage.CacheWriteInput`, from PR 1). Old rows with usage get 0, and `allowance_tokens_total` gains the kind `cache_write_input`.
+- Every `add column` is `if not exists`, because the ledger tests apply each migration twice to prove they are idempotent.
+- `ledger.Open` also refuses a table without every one of 0003's five columns, naming the file, since every insert would otherwise fail. As with 0002, an existing database (the compose volume included) needs 0003 applied by hand before the gateway rolls.
+
+`allowance_breaker_state` and `allowance_breaker_transitions_total` come from a `breaker.Config.OnChange` hook called on every transition. `allowance_attempts_total` counts each attempt once at classification, so an attempt in flight when a provider dies is counted after the death. The kill-primary test therefore bounds attempts after the kill by the PR 4 bound plus one in-flight attempt per worker, checks that the metric equals the attempts the transport saw, and checks that the breaker opened once and skipped the primary.
+
 ---
 
 ## 6. Mock provider

@@ -97,6 +97,25 @@ func classify(wrote bool, resp *http.Response, err error) class {
 	return final
 }
 
+// result names an attempt for allowance_attempts_total.
+func result(c class, resp *http.Response) string {
+	switch {
+	case c == committed:
+		return "ok"
+	case c == noResponse:
+		return "no_response"
+	case c == final:
+		return "client_4xx"
+	case c == shed:
+		return "429"
+	case resp == nil:
+		return "connect_error"
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+		return "auth_error"
+	}
+	return "5xx"
+}
+
 // closedIdle is net/http's error for a pooled connection the server closed before the
 // request was sent, so the server never read it. net/http does not replay a POST on it,
 // and the error is unexported, so it is matched by its text.
@@ -168,6 +187,7 @@ targets:
 			}
 			ticket, ok := br.Allow()
 			if !ok {
+				g.metrics.attempt(pl.target, "skipped_open")
 				break
 			}
 			allOpen = false
@@ -184,6 +204,7 @@ targets:
 				resp.Body.Close()
 				c, err = noResponse, context.DeadlineExceeded
 			}
+			g.metrics.attempt(pl.target, result(c, resp))
 			switch c {
 			case committed:
 				if ticket.Probe() {

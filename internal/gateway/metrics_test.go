@@ -42,6 +42,31 @@ func sample(t *testing.T, reg *prometheus.Registry, name string, want map[string
 	return 0, 0
 }
 
+// attempted sums a provider's attempts over every result but skipped_open.
+func attempted(t *testing.T, reg *prometheus.Registry, provider string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n float64
+	for _, f := range families {
+		if f.GetName() != "allowance_attempts_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["provider"] == provider && labels["result"] != "skipped_open" {
+				n += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return n
+}
+
 func TestMetrics_RecordSpendPerTierFromSettledUsage(t *testing.T) {
 	rdb := newRedis(t, redisURL(t))
 	reg := prometheus.NewRegistry()

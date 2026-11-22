@@ -102,7 +102,10 @@ func New(cfg Config) *Gateway {
 	}
 	for name, e := range cfg.Providers {
 		g.adapters[name] = provider.New(e)
-		g.breakers[name] = breaker.New(cfg.Resilience.Breaker)
+		bc := cfg.Resilience.Breaker
+		bc.OnChange = func(s breaker.State) { g.metrics.breaker(name, s) }
+		g.breakers[name] = breaker.New(bc)
+		g.metrics.breakerState.WithLabelValues(name).Set(float64(breaker.Closed))
 	}
 
 	g.mux = http.NewServeMux()
@@ -242,12 +245,12 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	level := slog.LevelInfo
 	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start), "attempts", s.attempts)
 	if hold == nil {
-		g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
+		g.metrics.observeRequest(caller.App, "none", "none", s, false, t)
 	} else {
-		g.metrics.observeRequest(caller.App, hold.Tier(), s.target.Model, chat.Stream, status, out, t)
+		g.metrics.observeRequest(caller.App, hold.Tier(), chat.Model, s, chat.Stream, t)
 		charge, label := settlement(s)
 		attrs = append(attrs, "model", s.target.Model, "provider", s.target.Provider, "charge", label)
-		f := requestFacts{caller: caller, model: s.target.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
+		f := requestFacts{caller: caller, route: chat.Model, served: s, stream: chat.Stream, charge: label, times: t}
 		go func() {
 			defer g.pending.done()
 			g.finish(hold, charge, f)

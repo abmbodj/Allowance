@@ -88,17 +88,18 @@ func TestLedger_EveryAdmittedRequestIsARowWithItsCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	var rows, actual int
+	var rows, actual, routed int
 	var cost, charged, tokens int64
 	err = conn.QueryRow(ctx, `
 select count(*), count(*) filter (where charge = 'actual' and settle = 'settled' and tier = 'supporter'),
+  count(*) filter (where route = 'gpt-5.4-mini' and provider = 'openai' and attempts = 1 and target_index = 0),
   sum(cost_nanos), sum(charged_nanos), sum(input_tokens * 1000 + output_tokens * 2000)
-from allowance.requests where end_user = any($1)`, users).Scan(&rows, &actual, &cost, &charged, &tokens)
+from allowance.requests where end_user = any($1)`, users).Scan(&rows, &actual, &routed, &cost, &charged, &tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows != n || actual != n {
-		t.Fatalf("%d rows, %d settled to actual usage on supporter, want %d", rows, actual, n)
+	if rows != n || actual != n || routed != n {
+		t.Fatalf("%d rows, %d settled to actual usage on supporter, %d served first try by the route's openai target, want %d", rows, actual, routed, n)
 	}
 	if cost != tokens || charged != cost {
 		t.Fatalf("ledger cost %d and charged %d nano-dollars, want both %d from the usage at policy prices", cost, charged, tokens)

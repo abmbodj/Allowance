@@ -171,31 +171,36 @@ func TestClassify(t *testing.T) {
 	status := func(code int) *http.Response { return &http.Response{StatusCode: code} }
 	broken := errors.New("connection reset")
 	for _, tc := range []struct {
-		name  string
-		wrote bool
-		resp  *http.Response
-		err   error
-		want  class
+		name   string
+		wrote  bool
+		resp   *http.Response
+		err    error
+		want   class
+		result string
 	}{
-		{"dial refused", false, nil, broken, retry},
-		{"written, then the connection broke", true, nil, broken, noResponse},
-		{"written, then the header timer fired", true, nil, errors.New("context canceled"), noResponse},
+		{"dial refused", false, nil, broken, retry, "connect_error"},
+		{"written, then the connection broke", true, nil, broken, noResponse, "no_response"},
+		{"written, then the header timer fired", true, nil, errors.New("context canceled"), noResponse, "no_response"},
 		// net/http's own word that the server had closed the pooled connection before the
 		// request, so it never read it. Go does not replay a POST on that error.
 		{"written to a connection the server had closed while idle", true, nil,
-			&url.Error{Op: "Post", URL: "http://upstream.test", Err: errors.New("http: server closed idle connection")}, retry},
-		{"2xx", true, status(200), nil, committed},
-		{"429", true, status(429), nil, shed},
-		{"500", true, status(500), nil, retry},
-		{"529", true, status(529), nil, retry},
-		{"401", true, status(401), nil, retry},
-		{"403", true, status(403), nil, retry},
-		{"400", true, status(400), nil, final},
-		{"404", true, status(404), nil, final},
-		{"413", true, status(413), nil, final},
+			&url.Error{Op: "Post", URL: "http://upstream.test", Err: errors.New("http: server closed idle connection")}, retry, "connect_error"},
+		{"2xx", true, status(200), nil, committed, "ok"},
+		{"429", true, status(429), nil, shed, "429"},
+		{"500", true, status(500), nil, retry, "5xx"},
+		{"529", true, status(529), nil, retry, "5xx"},
+		{"401", true, status(401), nil, retry, "auth_error"},
+		{"403", true, status(403), nil, retry, "auth_error"},
+		{"400", true, status(400), nil, final, "client_4xx"},
+		{"404", true, status(404), nil, final, "client_4xx"},
+		{"413", true, status(413), nil, final, "client_4xx"},
 	} {
-		if got := classify(tc.wrote, tc.resp, tc.err); got != tc.want {
+		got := classify(tc.wrote, tc.resp, tc.err)
+		if got != tc.want {
 			t.Errorf("%s: class %d, want %d", tc.name, got, tc.want)
+		}
+		if r := result(got, tc.resp); r != tc.result {
+			t.Errorf("%s: attempt result %q, want %q", tc.name, r, tc.result)
 		}
 	}
 }

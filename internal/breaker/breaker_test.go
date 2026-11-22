@@ -1,6 +1,7 @@
 package breaker
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -37,6 +38,21 @@ func fail(t *testing.T, b *Breaker, n int) {
 	t.Helper()
 	for range n {
 		allow(t, b).Report(Failure)
+	}
+}
+
+func TestBreaker_OnChangeSeesEveryTransition(t *testing.T) {
+	c := &clock{time.Date(2096, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var seen []string
+	b := New(Config{Failures: 2, Cooldown: time.Second, Now: c.now, OnChange: func(s State) { seen = append(seen, s.String()) }})
+	fail(t, b, 2)
+	c.advance(time.Second)
+	allow(t, b).Report(Failure)
+	c.advance(2 * time.Second)
+	allow(t, b).Report(Success)
+	allow(t, b).Report(Success)
+	if want := []string{"open", "half_open", "open", "half_open", "closed"}; !slices.Equal(seen, want) {
+		t.Fatalf("transitions %v, want %v", seen, want)
 	}
 }
 
