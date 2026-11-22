@@ -2,7 +2,9 @@ package ledger
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"strings"
@@ -132,31 +134,43 @@ func TestOpen_RefusesAMissingTable(t *testing.T) {
 }
 
 // Without 0002 every upstream_no_response row fails the outcome check and is dropped as
-// poison, so Open refuses that schema rather than lose the rows it charges in full.
-func TestOpen_RefusesASchemaWithoutNoResponse(t *testing.T) {
+// poison, and without 0003 every insert fails, so Open refuses either schema rather than
+// lose rows.
+func TestOpen_RefusesASchemaMissingAMigration(t *testing.T) {
 	ctx := context.Background()
 	pool := execPool(t)
-	if _, err := pool.Exec(ctx, "drop database if exists v1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, "create database v1"); err != nil {
-		t.Fatal(err)
-	}
-	u, _ := url.Parse(databaseURL(t))
-	u.Path = "/v1"
-	conn, err := pgx.Connect(ctx, u.String())
+	files, err := fs.Glob(Migrations, "migrations/*.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
-	sql, err := Migrations.ReadFile("migrations/0001_requests.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = Open(ctx, u.String(), prometheus.NewRegistry()); err == nil || !strings.Contains(err.Error(), "migrations/0002_no_response.sql") {
-		t.Fatalf("Open on a database with only 0001: %v, want an error naming 0002", err)
+	for applied := 1; applied < len(files); applied++ {
+		t.Run(files[applied], func(t *testing.T) {
+			db := fmt.Sprintf("v%d", applied)
+			if _, err := pool.Exec(ctx, "drop database if exists "+db); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, "create database "+db); err != nil {
+				t.Fatal(err)
+			}
+			u, _ := url.Parse(databaseURL(t))
+			u.Path = "/" + db
+			conn, err := pgx.Connect(ctx, u.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			for _, f := range files[:applied] {
+				sql, err := Migrations.ReadFile(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Exec(ctx, string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err = Open(ctx, u.String(), prometheus.NewRegistry()); err == nil || !strings.Contains(err.Error(), files[applied]) {
+				t.Fatalf("Open on a database with migrations before %s: %v, want an error naming it", files[applied], err)
+			}
+		})
 	}
 }

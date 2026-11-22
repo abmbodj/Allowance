@@ -406,7 +406,7 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Provider errors",
+      "title": "Upstream attempts by provider and result",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -441,8 +441,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (kind) (rate(allowance_provider_errors_total[1m]))",
-          "legendFormat": "{{kind}}"
+          "expr": "sum by (provider, result) (rate(allowance_attempts_total[1m]))",
+          "legendFormat": "{{provider}} {{result}}"
         }
       ]
     },
@@ -504,6 +504,106 @@
           },
           "expr": "sum(increase(allowance_ledger_rows_total{result=\"dropped\"}[5m]))",
           "legendFormat": "dropped rows (5m)"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Served requests by provider",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (provider) (rate(allowance_requests_total{code=\"2xx\"}[1m]))",
+          "legendFormat": "{{provider}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(allowance_requests_total{code=\"2xx\",fallback=\"true\"}[1m]))",
+          "legendFormat": "served by a fallback"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Breaker state (0 closed, 1 half-open, 2 open)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "max": 2,
+          "custom": {
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (provider) (allowance_breaker_state)",
+          "legendFormat": "{{provider}}"
         }
       ]
     }

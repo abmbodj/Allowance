@@ -114,13 +114,17 @@ func fullRow() Row {
 		App:           "riven",
 		EndUser:       "u_123",
 		Tier:          "supporter",
-		Model:         "gpt-5.4-mini",
+		Route:         "gpt-5.4-mini",
+		Model:         "claude-haiku-4-5",
+		Provider:      "anthropic",
+		Attempts:      2,
+		TargetIndex:   1,
 		Stream:        true,
 		Status:        200,
 		Outcome:       "ok",
 		Charge:        "actual",
 		Settle:        "settled",
-		Usage:         &budget.Usage{Input: 20, CachedInput: 100, Output: 30},
+		Usage:         &budget.Usage{Input: 20, CachedInput: 100, CacheWriteInput: 40, Output: 30},
 		CostNanos:     ptr(budget.Nanos(130_000)),
 		ReservedNanos: 300_000,
 		ChargedNanos:  130_000,
@@ -134,28 +138,31 @@ func fullRow() Row {
 func readRow(t *testing.T, pool *pgxpool.Pool, id string) Row {
 	t.Helper()
 	var (
-		r                     Row
-		month                 time.Time
-		status                int16
-		input, cached, output *int64
-		cost, ttfb            *int64
-		reserved, charged     int64
-		duration, overhead    int64
+		r                            Row
+		month                        time.Time
+		status, attempts, index      int16
+		input, cached, write, output *int64
+		cost, ttfb                   *int64
+		reserved, charged            int64
+		duration, overhead           int64
 	)
 	err := pool.QueryRow(context.Background(), `
 select replace(id::text, '-', ''), started_at, budget_month, app, end_user, tier, model, stream,
   status, outcome, charge, settle, input_tokens, cached_input_tokens, output_tokens, cost_nanos,
-  reserved_nanos, charged_nanos, duration_ms, ttfb_ms, overhead_us
+  reserved_nanos, charged_nanos, duration_ms, ttfb_ms, overhead_us, route, provider, attempts,
+  target_index, cache_write_input_tokens
 from allowance.requests where id = $1::uuid`, id).Scan(
 		&r.ID, &r.StartedAt, &month, &r.App, &r.EndUser, &r.Tier, &r.Model, &r.Stream,
 		&status, &r.Outcome, &r.Charge, &r.Settle, &input, &cached, &output, &cost,
-		&reserved, &charged, &duration, &ttfb, &overhead)
+		&reserved, &charged, &duration, &ttfb, &overhead, &r.Route, &r.Provider, &attempts,
+		&index, &write)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.StartedAt, r.BudgetMonth, r.Status = r.StartedAt.UTC(), month, int(status)
+	r.Attempts, r.TargetIndex = int(attempts), int(index)
 	if input != nil {
-		r.Usage = &budget.Usage{Input: *input, CachedInput: *cached, Output: *output}
+		r.Usage = &budget.Usage{Input: *input, CachedInput: *cached, CacheWriteInput: *write, Output: *output}
 	}
 	if cost != nil {
 		r.CostNanos = ptr(budget.Nanos(*cost))
@@ -182,9 +189,12 @@ func TestInsert_WritesEachRowOnce(t *testing.T) {
 	noAnswer := fullRow()
 	noAnswer.Status, noAnswer.Outcome, noAnswer.Charge = 504, "upstream_no_response", "reserved"
 	noAnswer.Usage, noAnswer.CostNanos, noAnswer.TTFB, noAnswer.ChargedNanos = nil, nil, nil, 300_000
-	batch := []Row{fullRow(), unknown, reserved, noAnswer}
+	allOpen := fullRow()
+	allOpen.Status, allOpen.Outcome, allOpen.Charge, allOpen.Attempts, allOpen.TargetIndex = 503, "upstream_unavailable", "nothing", 0, 0
+	allOpen.Usage, allOpen.CostNanos, allOpen.TTFB, allOpen.ChargedNanos = nil, nil, nil, 0
+	batch := []Row{fullRow(), unknown, reserved, noAnswer, allOpen}
 
-	for i, want := range []int64{4, 0} {
+	for i, want := range []int64{5, 0} {
 		written, err := insert(ctx, pool, batch)
 		if err != nil || written != want {
 			t.Fatalf("insert %d wrote %d rows, err %v; want %d", i+1, written, err, want)
@@ -217,6 +227,8 @@ func TestInsert_RejectsRowsTheChecksForbid(t *testing.T) {
 		"negative tokens":           {func(r *Row) { r.Usage = &budget.Usage{Output: -1} }, "23514", "requests_output_tokens_check"},
 		"negative cost":             {func(r *Row) { r.CostNanos = ptr(budget.Nanos(-5)) }, "23514", "requests_cost_nanos_check"},
 		"negative charged":          {func(r *Row) { r.ChargedNanos = -1 }, "23514", "requests_charged_nanos_check"},
+		"too many attempts":         {func(r *Row) { r.Attempts = 9 }, "23514", "requests_attempts_check"},
+		"target past a route's end": {func(r *Row) { r.TargetIndex = 4 }, "23514", "requests_target_index_check"},
 		"hold id that is not a key": {func(r *Row) { r.ID = "not-hex" }, "22P02", ""},
 	} {
 		t.Run(name, func(t *testing.T) {

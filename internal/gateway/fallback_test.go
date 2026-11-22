@@ -116,16 +116,21 @@ func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) 
 		name         string
 		primary      *counting
 		primaryCalls int32
+		result       string
+		skipped      float64
 		requests     int
 	}{
-		{"5xx takes the fallback at once", status(503), 2, 2},
-		{"401 means the gateway's key is bad there", status(401), 2, 2},
-		{"429 blocks the primary until Retry-After", status(429, "Retry-After", "30"), 1, 2},
+		{"5xx takes the fallback at once", status(503), 2, "5xx", 0, 2},
+		{"401 means the gateway's key is bad there", status(401), 2, "auth_error", 0, 2},
+		{"429 blocks the primary until Retry-After", status(429, "Retry-After", "30"), 1, "429", 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rdb := newRedis(t, redisURL(t))
 			backup := newUsageUpstream()
-			gw := serve(t, gateway.New(fallbackConfig(t, serve(t, tc.primary).URL, serve(t, backup).URL, rdb)))
+			cfg := fallbackConfig(t, serve(t, tc.primary).URL, serve(t, backup).URL, rdb)
+			reg := prometheus.NewRegistry()
+			cfg.Metrics = reg
+			gw := serve(t, gateway.New(cfg))
 			user := newUser(t)
 			for range tc.requests {
 				resp := post(t, t.Context(), gw, fallbackStream, user)
@@ -144,6 +149,26 @@ func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) 
 			}
 			// usageEvent's 20 input, 100 cached and 30 output tokens at mini-b's prices.
 			waitCounter(t, rdb, user, int64(tc.requests)*(20*3000+100*1000+30*4000))
+			for _, m := range []struct {
+				labels map[string]string
+				want   float64
+			}{
+				{map[string]string{"provider": "openai", "model": "gpt-5.4-mini", "result": tc.result}, float64(tc.primaryCalls)},
+				{map[string]string{"provider": "openai-b", "model": "mini-b", "result": "ok"}, float64(tc.requests)},
+			} {
+				if got, _ := sample(t, reg, "allowance_attempts_total", m.labels); got != m.want {
+					t.Errorf("attempts %v = %v, want %v", m.labels, got, m.want)
+				}
+			}
+			if tc.skipped > 0 {
+				if got, _ := sample(t, reg, "allowance_attempts_total", map[string]string{"provider": "openai", "result": "skipped_open"}); got != tc.skipped {
+					t.Errorf("skipped the blocked primary %v times, want %v", got, tc.skipped)
+				}
+			}
+			served := map[string]string{"route": "gpt-5.4-mini", "model": "mini-b", "provider": "openai-b", "fallback": "true", "outcome": "ok", "code": "2xx"}
+			if got, _ := sample(t, reg, "allowance_requests_total", served); got != float64(tc.requests) {
+				t.Errorf("requests served by the fallback %v, want %d", got, tc.requests)
+			}
 		})
 	}
 }
@@ -365,6 +390,19 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	if sum, n := sample(t, reg, "allowance_gateway_overhead_seconds", map[string]string{"phase": "pre"}); n != 1 || sum < 0 {
 		t.Fatalf("pre overhead %vs over %d requests, want only the request that made attempts observed", sum, n)
 	}
+	// The first request's retry of the last target found it open too, so the backup was
+	// skipped by both requests and the primary by the second only.
+	for p, skips := range map[string]float64{"openai": 1, "openai-b": 2} {
+		if got, _ := sample(t, reg, "allowance_breaker_state", map[string]string{"provider": p}); got != 2 {
+			t.Errorf("%s breaker state %v, want 2 (open)", p, got)
+		}
+		if got, _ := sample(t, reg, "allowance_breaker_transitions_total", map[string]string{"provider": p, "to": "open"}); got != 1 {
+			t.Errorf("%s opened %v times, want 1", p, got)
+		}
+		if got, _ := sample(t, reg, "allowance_attempts_total", map[string]string{"provider": p, "result": "skipped_open"}); got != skips {
+			t.Errorf("%s skipped %v times, want %v", p, got, skips)
+		}
+	}
 	waitCounter(t, rdb, user, 0)
 }
 
@@ -416,19 +454,20 @@ func TestFallback_KillPrimary(t *testing.T) {
 	cfg := fallbackConfig(t, primary.URL, serve(t, backupReads).URL, rdb)
 	const failures = 5
 	cfg.Resilience.Breaker.Failures = failures
-	cfg.Metrics = prometheus.NewRegistry()
+	reg := prometheus.NewRegistry()
+	cfg.Metrics = reg
 	w, err := ledger.Open(ctx, dbURL, cfg.Metrics)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Ledger = w
 	gw := gateway.New(cfg)
-	var killedAt, dialsAfterKill atomic.Int64
+	var primaryDials atomic.Int64
 	primaryHost := strings.TrimPrefix(primary.URL, "http://")
 	gateway.WrapTransport(gw, func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if k := killedAt.Load(); k != 0 && r.URL.Host == primaryHost && time.Now().UnixNano() > k {
-				dialsAfterKill.Add(1)
+			if r.URL.Host == primaryHost {
+				primaryDials.Add(1)
 			}
 			return rt.RoundTrip(r)
 		})
@@ -473,7 +512,7 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	time.Sleep(killAt)
 	killed := time.Now()
-	killedAt.Store(killed.UnixNano())
+	beforeKill := attempted(t, reg, "openai")
 	primary.CloseClientConnections()
 	primary.Close()
 	wg.Wait()
@@ -518,14 +557,24 @@ func TestFallback_KillPrimary(t *testing.T) {
 			t.Errorf("request %s reached the backup %d times", id, n)
 		}
 	}
-	// Until the breaker opens, each request makes at most a dial and its quick retry, and
-	// at most one request per worker is out when the count reaches the threshold. The
-	// 10s cooldown sends no probe before the run ends.
-	got, bound := dialsAfterKill.Load(), int64(2*(failures+workers))
-	if got > bound {
-		t.Errorf("%d primary attempts after the kill, want at most %d: the breaker never stopped them", got, bound)
+	if got, dials := attempted(t, reg, "openai"), primaryDials.Load(); got != float64(dials) {
+		t.Errorf("allowance_attempts_total counts %v primary attempts, the transport saw %d", got, dials)
 	}
-	t.Logf("%d primary attempts after the kill, bound %d; %d requests read by the primary, %d by the backup", got, bound, len(primaryIDs), len(backupIDs))
+	// Until the breaker opens, each request makes at most a dial and its quick retry, and
+	// at most one request per worker is out when the count reaches the threshold. Each
+	// worker's attempt in flight at the kill is also counted after it. The 10s cooldown
+	// sends no probe before the run ends.
+	got, bound := attempted(t, reg, "openai")-beforeKill, float64(2*(failures+workers)+workers)
+	if got > bound {
+		t.Errorf("%v primary attempts after the kill, want at most %v: the breaker never stopped them", got, bound)
+	}
+	if opened, _ := sample(t, reg, "allowance_breaker_transitions_total", map[string]string{"provider": "openai", "to": "open"}); opened != 1 {
+		t.Errorf("the primary's breaker opened %v times, want once", opened)
+	}
+	if skipped, _ := sample(t, reg, "allowance_attempts_total", map[string]string{"provider": "openai", "result": "skipped_open"}); skipped < float64(afterKill)/2 {
+		t.Errorf("%v requests skipped the open primary, want most of the %d after the kill", skipped, afterKill)
+	}
+	t.Logf("%v primary attempts after the kill, bound %v; %d requests read by the primary, %d by the backup", got, bound, len(primaryIDs), len(backupIDs))
 
 	if err := gw.Wait(ctx); err != nil {
 		t.Fatal(err)
@@ -551,6 +600,14 @@ from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &ov
 	// Nanos per token at fallbackPolicy's prices: input, cached input, output.
 	prices := map[string][3]int64{"gpt-5.4-mini": {1000, 500, 2000}, "mini-b": {3000, 1000, 4000}}
 	served := map[string]int{}
+	var misrouted int
+	if err := conn.QueryRow(ctx, `select count(*) from allowance.requests where end_user = any($1) and (route <> 'gpt-5.4-mini'
+  or (model, provider, target_index) not in (('gpt-5.4-mini', 'openai', 0), ('mini-b', 'openai-b', 1)) or attempts not between 1 and 4)`, users).Scan(&misrouted); err != nil {
+		t.Fatal(err)
+	}
+	if misrouted != 0 {
+		t.Errorf("%d ledger rows do not name the route, the served target and its position, or 1 to 4 attempts", misrouted)
+	}
 	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, output_tokens, charged_nanos
 from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
 	if err != nil {

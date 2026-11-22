@@ -27,6 +27,9 @@ type Config struct {
 	MaxCooldown time.Duration
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
+	// OnChange, if set, gets the new state on every transition. It runs under the
+	// breaker's lock, so it must not call back into the breaker.
+	OnChange func(State)
 }
 
 type Breaker struct {
@@ -183,4 +186,17 @@ func (b *Breaker) open() {
 
 func (b *Breaker) set(s State) {
 	b.state, b.gen, b.failures, b.probing = s, b.gen+1, 0, false
+	if b.cfg.OnChange != nil {
+		b.cfg.OnChange(s)
+	}
+}
+
+func (s State) String() string {
+	switch s {
+	case Closed:
+		return "closed"
+	case HalfOpen:
+		return "half_open"
+	}
+	return "open"
 }
