@@ -411,15 +411,18 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 // translated providers drop the user field.
 var requestID = regexp.MustCompile(`req:([A-Za-z0-9-]+)`)
 
-// reads records the request ids that reached a mock's handler. A provider that read a
-// request may have billed it.
+// reads records the request ids that reached a mock's handler, and the usage the mock
+// reported for each in X-Mock-Usage. A provider that read a request may have billed it.
 type reads struct {
-	mu  sync.Mutex
-	ids map[string]int
-	h   http.Handler
+	mu    sync.Mutex
+	ids   map[string]int
+	usage map[string]string
+	h     http.Handler
 }
 
-func newReads(h http.Handler) *reads { return &reads{ids: map[string]int{}, h: h} }
+func newReads(h http.Handler) *reads {
+	return &reads{ids: map[string]int{}, usage: map[string]string{}, h: h}
+}
 
 func (s *reads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
@@ -432,6 +435,17 @@ func (s *reads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	s.h.ServeHTTP(w, r)
+	s.mu.Lock()
+	s.usage[id] = w.Header().Get("X-Mock-Usage")
+	s.mu.Unlock()
+}
+
+// reported is the prompt and output tokens the mock reported for id.
+func (s *reads) reported(id string) (prompt, output int64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := fmt.Sscanf(s.usage[id], "%d,%d", &prompt, &output)
+	return prompt, output, err == nil
 }
 
 func (s *reads) counts() map[string]int {
@@ -542,18 +556,22 @@ func load(srv, prefix string, workers int, run time.Duration, mixed bool) ([]str
 }
 
 // target is a route target as the ledger records it, with its prices in nano-dollars per
-// token: input, cached input, cache write and output.
+// token (input, cached input, cache write and output), and the cache reads and writes its
+// mock reports.
 type target struct {
 	model, provider string
 	prices          [4]int64
+	cached, write   int64
 }
 
 // checkLedger drains the gateway and the ledger, then checks the rows of the users'
 // requests: one per request, none charged above its reservation or left unsettled, each
 // naming the route, a target at its position and one or two attempts per target, every
-// actual charge priced at the served model, and the ledger equal to each user's Redis day
-// counter. It returns the rows charged actual usage per model.
-func checkLedger(t *testing.T, gw *gateway.Gateway, w *ledger.Writer, dbURL string, rdb *redis.Client, users []string, requests int, route []target) map[string]int {
+// actual charge priced at the served model from the exact usage its mock reported, every
+// request that may have been billed without usage charged its reservation, and the ledger
+// equal to each user's Redis day counter. mocks are keyed by provider. It returns the rows
+// charged actual usage per model.
+func checkLedger(t *testing.T, gw *gateway.Gateway, w *ledger.Writer, dbURL string, rdb *redis.Client, users []string, requests int, route []target, mocks map[string]*reads) map[string]int {
 	t.Helper()
 	ctx := context.Background()
 	if err := gw.Wait(ctx); err != nil {
@@ -579,10 +597,10 @@ from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &ov
 	}
 	var models, providers []string
 	var positions []int32
-	prices := map[string][4]int64{}
+	targets := map[string]target{}
 	for i, tg := range route {
 		models, providers, positions = append(models, tg.model), append(providers, tg.provider), append(positions, int32(i))
-		prices[tg.model] = tg.prices
+		targets[tg.model] = tg
 	}
 	var misrouted int
 	if err := conn.QueryRow(ctx, `select count(*) from allowance.requests where end_user = any($1) and (route <> 'gpt-5.4-mini'
@@ -593,26 +611,44 @@ from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &ov
 	if misrouted != 0 {
 		t.Errorf("%d ledger rows do not name the route, the served target and its position, or 1 to %d attempts", misrouted, 2*len(route))
 	}
-	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens, charged_nanos
-from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
+	// Each user sends one request at a time, so its rows in start order are its requests
+	// in order, which load numbers in each prompt.
+	all, err := conn.Query(ctx, `select end_user, model, provider, charge, outcome, input_tokens, cached_input_tokens,
+  cache_write_input_tokens, output_tokens, reserved_nanos, charged_nanos
+from allowance.requests where end_user = any($1) order by end_user, started_at`, users)
 	if err != nil {
 		t.Fatal(err)
 	}
 	served := map[string]int{}
-	for actual.Next() {
-		var model string
-		var u [4]int64
-		var charged int64
-		if err := actual.Scan(&model, &u[0], &u[1], &u[2], &u[3], &charged); err != nil {
+	seq := map[string]int{}
+	for all.Next() {
+		var user, model, provider, charge, outcome string
+		var in, cached, write, out *int64
+		var reserved, charged int64
+		if err := all.Scan(&user, &model, &provider, &charge, &outcome, &in, &cached, &write, &out, &reserved, &charged); err != nil {
 			t.Fatal(err)
 		}
-		p, known := prices[model]
-		if want := u[0]*p[0] + u[1]*p[1] + u[2]*p[2] + u[3]*p[3]; !known || charged != want {
+		id := fmt.Sprintf("%s-%d", user, seq[user])
+		seq[user]++
+		if (outcome == "upstream_truncated" || outcome == "upstream_no_response") && charge != "actual" && (charge != "reserved" || charged != reserved) {
+			t.Errorf("request %s ended %s and was charged %s %d, want its reservation %d", id, outcome, charge, charged, reserved)
+		}
+		if charge != "actual" {
+			continue
+		}
+		tg, known := targets[model]
+		u := [4]int64{*in, *cached, *write, *out}
+		if want := u[0]*tg.prices[0] + u[1]*tg.prices[1] + u[2]*tg.prices[2] + u[3]*tg.prices[3]; !known || charged != want {
 			t.Errorf("row served by %s with usage %v charged %d, want %d at its own price", model, u, charged, want)
+		}
+		prompt, output, ok := mocks[provider].reported(id)
+		if !ok || u[0]+u[1]+u[2] != prompt || u[1] != tg.cached || u[2] != tg.write || u[3] != output {
+			t.Errorf("request %s served by %s recorded usage %v, its mock reported %d prompt tokens (%d cached, %d cache writes) and %d output",
+				id, provider, u, prompt, tg.cached, tg.write, output)
 		}
 		served[model]++
 	}
-	if err := actual.Err(); err != nil {
+	if err := all.Err(); err != nil {
 		t.Fatal(err)
 	}
 	for _, user := range users {
@@ -718,13 +754,14 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", len(results), afterKill, inFlight, 100*float64(ok)/float64(len(results)))
 
-	readOnce(t, map[string]*reads{"primary": primaryReads, "backup": backupReads})
+	mocks := map[string]*reads{"openai": primaryReads, "openai-b": backupReads}
+	readOnce(t, mocks)
 	checkKilled(t, reg, "openai", dialed.to(primary), beforeKill, failures, workers, afterKill)
 
 	served := checkLedger(t, gw, w, dbURL, rdb, users, len(results), []target{
-		{"gpt-5.4-mini", "openai", [4]int64{1000, 500, 0, 2000}},
-		{"mini-b", "openai-b", [4]int64{3000, 1000, 0, 4000}},
-	})
+		{"gpt-5.4-mini", "openai", [4]int64{1000, 500, 0, 2000}, 0, 0},
+		{"mini-b", "openai-b", [4]int64{3000, 1000, 0, 4000}, 0, 0},
+	}, mocks)
 	if served["mini-b"] < afterKill {
 		t.Errorf("%d rows charged at the backup's price, want at least the %d requests after the kill", served["mini-b"], afterKill)
 	}
