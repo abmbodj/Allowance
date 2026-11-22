@@ -49,6 +49,10 @@ type Call interface {
 	Header(upstream http.Header) http.Header
 	// ErrorBody turns a final non-2xx upstream body into an OpenAI-shaped error body.
 	ErrorBody(status int, body []byte) []byte
+	// KeyRejected is true when a non-2xx answer refuses the gateway's own credentials in a
+	// status that does not say so, as Gemini's 400 API_KEY_INVALID does. Like a 401, it is
+	// about the endpoint, not the client's request.
+	KeyRejected(status int, body []byte) bool
 	// StreamsUpstream is true when the upstream answers as a stream whatever the client
 	// asked, so its headers come before generation.
 	StreamsUpstream() bool

@@ -268,8 +268,12 @@ targets:
 					body = nil
 				}
 				resp.Body.Close()
+				keyRejected := c == final && pl.call.KeyRejected(resp.StatusCode, body)
+				if keyRejected {
+					c = retry
+				}
 				last.call, last.status, last.header, last.body = pl.call, resp.StatusCode, resp.Header, body
-				last.hidden = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (c == final && pl.index > 0)
+				last.hidden = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || keyRejected || (c == final && pl.index > 0)
 			}
 			timer.Stop()
 			switch c {

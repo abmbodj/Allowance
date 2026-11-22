@@ -167,6 +167,19 @@ func (c geminiCall) Header(upstream http.Header) http.Header {
 
 func (c geminiCall) StreamsUpstream() bool { return true }
 
+// KeyRejected is Gemini's 400 with reason API_KEY_INVALID, its answer to a bad key.
+func (c geminiCall) KeyRejected(status int, body []byte) bool {
+	var e struct {
+		Error struct {
+			Details []struct{ Reason string }
+		}
+	}
+	if status != http.StatusBadRequest || json.Unmarshal(body, &e) != nil {
+		return false
+	}
+	return slices.ContainsFunc(e.Error.Details, func(d struct{ Reason string }) bool { return d.Reason == "API_KEY_INVALID" })
+}
+
 // ErrorBody rewrites Gemini's {"error":{"code","message","status"}} as OpenAI's shape.
 func (c geminiCall) ErrorBody(status int, body []byte) []byte {
 	var e struct {
