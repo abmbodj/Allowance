@@ -28,17 +28,19 @@ import (
 type user struct{ id, app, key, tier string }
 
 // tally is one tier's spend as loadgen saw it, in nano-dollars. Failed requests were
-// admitted but not served, so loadgen has no usage to price them by.
+// admitted but not served. One whose body broke after its usage is priced by that usage,
+// as the gateway charged it; any other has no usage to price it by.
 type tally struct {
 	admitted, refused, failed int
 	nanos                     int64
 }
 
 // reply is what loadgen saw of one request. A request it hung up on early is served.
+// priced is set when loadgen knows the usage the gateway charged.
 type reply struct {
-	admitted, served bool
-	model            string
-	in, out          int64
+	admitted, served, priced bool
+	model                    string
+	in, out                  int64
 }
 
 func main() {
@@ -52,6 +54,7 @@ func main() {
 	priceList := flag.String("prices", "gpt-5.4-mini=750:4500,claude-haiku-4-5=1000:5000,gemini-2.5-flash=300:2500",
 		"model=input:output policy prices per token, nano-dollars")
 	hangup := flag.Float64("hangup", 0.1, "fraction of streams served by the OpenAI mock that hang up after the first event")
+	minSuccess := flag.Float64("min-success", 0, "fail when fewer than this fraction of admitted requests are served")
 	flag.Parse()
 
 	prices := map[string][2]int64{}
@@ -99,12 +102,14 @@ func main() {
 			case !r.served:
 				t.failed++
 			default:
+				servedBy[r.model]++
+			}
+			if r.priced {
 				p, ok := prices[r.model]
 				if !ok {
 					log.Fatalf("served by %q, which -prices does not price", r.model)
 				}
 				t.nanos += r.in*p[0] + r.out*p[1]
-				servedBy[r.model]++
 			}
 			t.admitted++
 		})
@@ -144,6 +149,10 @@ func main() {
 		fmt.Println("FAIL: ledger, Prometheus and loadgen disagree")
 		os.Exit(1)
 	}
+	if !succeeded(admitted, failed, *minSuccess) {
+		fmt.Printf("FAIL: success ratio below -min-success %.2f%%\n", 100**minSuccess)
+		os.Exit(1)
+	}
 	fmt.Println("PASS: ledger, Prometheus and loadgen agree per tier")
 }
 
@@ -160,8 +169,9 @@ func pushTier(gateway string, u user) {
 	}
 }
 
-// send makes one request with a varied prompt and output limit. A 429 is a refusal, and
-// any other status or a broken body is a failed admitted request. The OpenAI mock's
+// send makes one request with a varied prompt and output limit. A 429 with a budget
+// refusal code is a refusal. Any other status, a 429 relayed from upstream after
+// admission included, or a broken body is a failed admitted request. The OpenAI mock's
 // X-Mock-Usage header arrives first, so that many of the streams it serves hang up after
 // the first event. Translated providers do not pass the header on, so a request they
 // serve is read in full and priced by the usage the gateway reported in the body.
@@ -182,38 +192,53 @@ func send(gateway string, u user, i int, hangup float64) reply {
 		log.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		io.Copy(io.Discard, resp.Body)
-		return reply{}
-	}
 	r := reply{admitted: true, model: resp.Header.Get("X-Allowance-Model")}
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body)
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusTooManyRequests && refusal(raw) {
+			return reply{}
+		}
 		return r
 	}
 	if in, out, ok := strings.Cut(resp.Header.Get("X-Mock-Usage"), ","); ok {
 		if stream && rand.Float64() < hangup {
 			bufio.NewReader(resp.Body).ReadString('\n')
 			cancel()
-		} else if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		} else if raw, err := io.ReadAll(resp.Body); err != nil {
+			// The gateway charged the usage chunk if it came before the break.
+			_, _, r.priced = bodyUsage(raw, r.model)
+			r.in, r.out = atoi(in), atoi(out)
 			return r
 		}
-		r.served, r.in, r.out = true, atoi(in), atoi(out)
+		r.served, r.priced, r.in, r.out = true, true, atoi(in), atoi(out)
 		return r
 	}
 	raw, err := io.ReadAll(resp.Body)
+	r.in, r.out, r.priced = bodyUsage(raw, r.model)
 	if err != nil {
 		return r
 	}
-	r.in, r.out = bodyUsage(raw, r.model)
+	if !r.priced {
+		log.Fatalf("%s served a response with no X-Mock-Usage and no usage in its body", r.model)
+	}
 	r.served = true
 	return r
 }
 
-// bodyUsage reads the usage the gateway reported to the client: a stream's usage chunk,
-// or a chat.completion's usage. -prices has no cached-input price, and the compose mocks
+// refusal is a 429 body with one of the budget's refusal codes, as opposed to an
+// upstream's 429 relayed after admission.
+func refusal(raw []byte) bool {
+	var e struct {
+		Error struct{ Code string }
+	}
+	json.Unmarshal(raw, &e)
+	return e.Error.Code == "rate_limited" || e.Error.Code == "daily_budget_exceeded" || e.Error.Code == "monthly_budget_exceeded"
+}
+
+// bodyUsage reads the usage the gateway reported to the client, if any: a stream's usage
+// chunk, or a chat.completion's usage. -prices has no cached-input price, and the compose mocks
 // report no cache reads, so cached tokens are fatal.
-func bodyUsage(raw []byte, model string) (in, out int64) {
+func bodyUsage(raw []byte, model string) (in, out int64, ok bool) {
 	objects := [][]byte{raw}
 	if bytes.HasPrefix(raw, []byte("data: ")) {
 		objects = nil
@@ -239,10 +264,9 @@ func bodyUsage(raw []byte, model string) (in, out int64) {
 		if c.Usage.Details.Cached != 0 {
 			log.Fatalf("%s reported %d cached tokens, which loadgen does not price", model, c.Usage.Details.Cached)
 		}
-		return c.Usage.Prompt, c.Usage.Completion
+		return c.Usage.Prompt, c.Usage.Completion, true
 	}
-	log.Fatalf("%s served a response with no X-Mock-Usage and no usage in its body", model)
-	return 0, 0
+	return 0, 0, false
 }
 
 func atoi(s string) int64 {
@@ -316,4 +340,9 @@ from allowance.requests where end_user like $1 group by tier`, run+"-%")
 		log.Fatal(err)
 	}
 	return out
+}
+
+// succeeded is whether the admitted requests that were served reach min, as a fraction.
+func succeeded(admitted, failed int, min float64) bool {
+	return admitted == 0 || float64(admitted-failed) >= min*float64(admitted)
 }
