@@ -172,3 +172,37 @@ func TestBreaker_TicketlessFailureCountsOnlyWhenClosed(t *testing.T) {
 		t.Fatalf("state %v, want closed", b.State())
 	}
 }
+
+func TestBreaker_ReadyPredictsAllowWithoutTakingATicket(t *testing.T) {
+	b, c := newBreaker(t)
+	ready := func(want bool, why string) {
+		t.Helper()
+		for range 2 {
+			if got := b.Ready(); got != want {
+				t.Fatalf("Ready %v %s, want %v", got, why, want)
+			}
+		}
+	}
+	ready(true, "while closed")
+	if allow(t, b).Probe() {
+		t.Fatal("a closed breaker's ticket is a probe")
+	}
+	b.Block(c.now().Add(time.Second))
+	ready(false, "while blocked")
+	c.advance(time.Second)
+	fail(t, b, 3)
+	ready(false, "while open")
+	c.advance(10 * time.Second)
+	ready(true, "once the cooldown passed")
+	if b.State() != Open {
+		t.Fatalf("state %v, want Ready to leave the breaker open", b.State())
+	}
+	probe := allow(t, b)
+	if !probe.Probe() {
+		t.Fatal("the half-open ticket is not a probe")
+	}
+	ready(false, "while the probe is out")
+	refused(t, b, "while the probe is out")
+	probe.Report(Success)
+	ready(true, "after the probe closed it")
+}

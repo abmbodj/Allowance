@@ -55,9 +55,9 @@ func New(cfg Config) *Breaker {
 type Result int
 
 const (
-	// Success is 2xx headers.
+	// Success is a response the provider served.
 	Success Result = iota
-	// Failure is a connect error, a 5xx, an auth error or no response.
+	// Failure is a connect error, a 5xx, an auth error, no response or a body cut short.
 	Failure
 	// Neutral is a sane answer that says nothing about the provider's health: a client
 	// 4xx or a 429.
@@ -92,6 +92,11 @@ func (b *Breaker) Allow() (Ticket, bool) {
 	b.probing = b.state == HalfOpen
 	return Ticket{b, b.gen, b.probing, new(atomic.Bool)}, true
 }
+
+// Probe is true for the half-open probe. It holds every other attempt off the endpoint
+// until it is reported, so a caller reports it as soon as the provider answers, and any
+// other ticket only once its response has ended.
+func (t Ticket) Probe() bool { return t.probe }
 
 // Report applies r if the ticket's state is still current. A probe's Success or Neutral
 // closes the breaker and resets the cooldown; its Failure reopens it with the cooldown
@@ -130,14 +135,21 @@ func (b *Breaker) Block(until time.Time) {
 	}
 }
 
-// Failure counts a failure outside any ticket, such as a committed stream that broke
-// mid-body. It counts only in Closed, so it never reopens a breaker from HalfOpen.
+// Failure counts a failure outside any ticket, such as a probe's stream that broke
+// mid-body after the probe was reported. It counts only in Closed, so it never reopens a breaker from HalfOpen.
 func (b *Breaker) Failure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.state == Closed {
 		b.fail()
 	}
+}
+
+// Ready is true when Allow would return a ticket now. It takes none.
+func (b *Breaker) Ready() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.cfg.Now().Before(b.until) && !(b.state == HalfOpen && b.probing)
 }
 
 // State is for metrics.
