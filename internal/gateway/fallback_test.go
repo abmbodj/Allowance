@@ -1,10 +1,12 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -366,17 +368,54 @@ func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
 	waitCounter(t, rdb, user, 0)
 }
 
+// reads records the request ids that reached a mock's handler. A provider that read a
+// request may have billed it.
+type reads struct {
+	mu  sync.Mutex
+	ids map[string]int
+	h   http.Handler
+}
+
+func newReads(h http.Handler) *reads { return &reads{ids: map[string]int{}, h: h} }
+
+func (s *reads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var body struct{ User string }
+	json.Unmarshal(raw, &body)
+	s.mu.Lock()
+	s.ids[body.User]++
+	s.mu.Unlock()
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	s.h.ServeHTTP(w, r)
+}
+
+func (s *reads) counts() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.ids)
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // TestFallback_KillPrimary kills the primary mid-run, as a dead process looks: in-flight
 // streams break and new dials are refused. Requests keep succeeding through the backup,
-// and the ledger and Redis agree on every charge.
+// no request is sent to the backup once the primary read it, the primary's breaker stops
+// the dials, each served row is priced at its own model, and the ledger and Redis agree
+// on every charge.
 func TestFallback_KillPrimary(t *testing.T) {
 	ctx := context.Background()
 	dbURL := migratedPostgres(t)
 	rdb := newRedis(t, redisURL(t))
-	mock := mockprovider.Config{Chunks: 8, ChunkDelay: 5 * time.Millisecond}
-	primary := httptest.NewServer(mockprovider.New(mock))
+	// The primary's TTFB leaves requests it has read but not yet answered at the kill.
+	primaryReads := newReads(mockprovider.New(mockprovider.Config{TTFB: 20 * time.Millisecond, Chunks: 8, ChunkDelay: 5 * time.Millisecond}))
+	backupReads := newReads(mockprovider.New(mockprovider.Config{Chunks: 8, ChunkDelay: 5 * time.Millisecond}))
+	primary := httptest.NewServer(primaryReads)
 	t.Cleanup(primary.Close)
-	cfg := fallbackConfig(t, primary.URL, serve(t, mockprovider.New(mock)).URL, rdb)
+	cfg := fallbackConfig(t, primary.URL, serve(t, backupReads).URL, rdb)
+	const failures = 5
+	cfg.Resilience.Breaker.Failures = failures
 	cfg.Metrics = prometheus.NewRegistry()
 	w, err := ledger.Open(ctx, dbURL, cfg.Metrics)
 	if err != nil {
@@ -384,6 +423,16 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	cfg.Ledger = w
 	gw := gateway.New(cfg)
+	var killedAt, dialsAfterKill atomic.Int64
+	primaryHost := strings.TrimPrefix(primary.URL, "http://")
+	gateway.WrapTransport(gw, func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if k := killedAt.Load(); k != 0 && r.URL.Host == primaryHost && time.Now().UnixNano() > k {
+				dialsAfterKill.Add(1)
+			}
+			return rt.RoundTrip(r)
+		})
+	})
 	srv := serve(t, gw)
 
 	type result struct {
@@ -403,9 +452,10 @@ func TestFallback_KillPrimary(t *testing.T) {
 		user := fmt.Sprintf("kill-%d-%d", i, begin.UnixNano())
 		users = append(users, user)
 		wg.Go(func() {
-			for time.Since(begin) < run {
+			for n := 0; time.Since(begin) < run; n++ {
 				r := result{start: time.Now()}
-				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(fallbackStream))
+				body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true,"user":"%s-%d"}`, user, n)
+				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
 				req.Header.Set("Authorization", "Bearer "+appKey)
 				req.Header.Set("X-End-User-ID", user)
 				resp, err := http.DefaultClient.Do(req)
@@ -423,6 +473,7 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	time.Sleep(killAt)
 	killed := time.Now()
+	killedAt.Store(killed.UnixNano())
 	primary.CloseClientConnections()
 	primary.Close()
 	wg.Wait()
@@ -455,6 +506,27 @@ func TestFallback_KillPrimary(t *testing.T) {
 	}
 	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", total, afterKill, inFlight, 100*float64(ok)/float64(total))
 
+	// Once a provider read a request, it may have billed it, so no other attempt follows.
+	primaryIDs, backupIDs := primaryReads.counts(), backupReads.counts()
+	for id, n := range primaryIDs {
+		if n > 1 || backupIDs[id] > 0 {
+			t.Errorf("request %s reached the primary %d times and the backup %d times after the primary read it", id, n, backupIDs[id])
+		}
+	}
+	for id, n := range backupIDs {
+		if n > 1 {
+			t.Errorf("request %s reached the backup %d times", id, n)
+		}
+	}
+	// Until the breaker opens, each request makes at most a dial and its quick retry, and
+	// at most one request per worker is out when the count reaches the threshold. The
+	// 10s cooldown sends no probe before the run ends.
+	got, bound := dialsAfterKill.Load(), int64(2*(failures+workers))
+	if got > bound {
+		t.Errorf("%d primary attempts after the kill, want at most %d: the breaker never stopped them", got, bound)
+	}
+	t.Logf("%d primary attempts after the kill, bound %d; %d requests read by the primary, %d by the backup", got, bound, len(primaryIDs), len(backupIDs))
+
 	if err := gw.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -475,6 +547,32 @@ from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &ov
 	}
 	if rows != total || over != 0 || overran != 0 {
 		t.Fatalf("%d ledger rows for %d requests, %d charged above their reservation, %d not settled cleanly", rows, total, over, overran)
+	}
+	// Nanos per token at fallbackPolicy's prices: input, cached input, output.
+	prices := map[string][3]int64{"gpt-5.4-mini": {1000, 500, 2000}, "mini-b": {3000, 1000, 4000}}
+	served := map[string]int{}
+	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, output_tokens, charged_nanos
+from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for actual.Next() {
+		var model string
+		var input, cached, output, charged int64
+		if err := actual.Scan(&model, &input, &cached, &output, &charged); err != nil {
+			t.Fatal(err)
+		}
+		p, known := prices[model]
+		if want := input*p[0] + cached*p[1] + output*p[2]; !known || charged != want {
+			t.Errorf("row served by %s with usage %d/%d/%d charged %d, want %d at its own price", model, input, cached, output, charged, want)
+		}
+		served[model]++
+	}
+	if err := actual.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if served["mini-b"] < afterKill {
+		t.Errorf("%d rows charged at the backup's price, want at least the %d requests after the kill", served["mini-b"], afterKill)
 	}
 	for _, user := range users {
 		var charged int64
