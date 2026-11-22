@@ -151,6 +151,9 @@ targets:
 			s.attempts++
 			s.target, s.index = pl.target, pl.index
 			t.upstreamReq = time.Now()
+			if t.firstReq.IsZero() {
+				t.firstReq = t.upstreamReq
+			}
 			resp, wrote, timer, err := g.do(ctx, pl.call, r.Header.Get("Accept"), maxOut, timeout)
 			c := classify(wrote, resp, err)
 			if c == committed && !timer.Stop() {

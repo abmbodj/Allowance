@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/abmbodj/allowance/internal/budget"
@@ -179,6 +180,27 @@ func TestFallback_ClientErrorIsFinal(t *testing.T) {
 		t.Fatal("a client error fell back")
 	}
 	waitCounter(t, rdb, user, 0)
+}
+
+func TestFallback_OverheadLeavesOutFailedAttempts(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	slow := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}}
+	cfg := fallbackConfig(t, serve(t, slow).URL, serve(t, newUsageUpstream()).URL, rdb)
+	reg := prometheus.NewRegistry()
+	cfg.Metrics = reg
+	gw := serve(t, gateway.New(cfg))
+
+	resp := post(t, t.Context(), gw, fallbackStream, newUser(t))
+	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, read error %v", resp.StatusCode, err)
+	}
+	if sum, n := sample(t, reg, "allowance_gateway_overhead_seconds", map[string]string{"phase": "pre"}); n != 1 || sum < 0 || sum >= 0.3 {
+		t.Fatalf("pre overhead %vs over %d requests, want the gateway's own time without the failed 300ms attempt", sum, n)
+	}
 }
 
 func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {

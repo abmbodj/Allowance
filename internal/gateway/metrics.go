@@ -59,14 +59,24 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 type requestTimes struct {
 	start       time.Time     // handler entry
 	bodyRead    time.Time     // request body fully read
-	upstreamReq time.Time     // just before client.Do
+	firstReq    time.Time     // just before the first attempt; zero if none started
+	upstreamReq time.Time     // just before the last attempt
 	firstByte   time.Time     // first upstream body byte; zero if none
-	end         time.Time     // forward returned
+	end         time.Time     // serve returned
 	filter      time.Duration // summed time inside Meter.Filter and Meter.End
 }
 
+// pre is parse, admit and rewrite: the time to the first attempt, so failed attempts and
+// backoff waits are not counted. It is 0 when no attempt started.
+func (t requestTimes) pre() time.Duration {
+	if t.firstReq.IsZero() {
+		return 0
+	}
+	return t.firstReq.Sub(t.bodyRead)
+}
+
 // overhead leaves out the client's upload, upstream's latency and the client's download.
-func (t requestTimes) overhead() time.Duration { return t.upstreamReq.Sub(t.bodyRead) + t.filter }
+func (t requestTimes) overhead() time.Duration { return t.pre() + t.filter }
 
 func (m *metrics) observeRequest(app, tier, model string, stream bool, status int, out outcome, t requestTimes) {
 	code := "none"
@@ -79,7 +89,9 @@ func (m *metrics) observeRequest(app, tier, model string, stream bool, status in
 	if !t.firstByte.IsZero() {
 		m.ttfb.WithLabelValues(model, s).Observe(t.firstByte.Sub(t.upstreamReq).Seconds())
 	}
-	m.overhead.WithLabelValues(app, "pre").Observe(t.upstreamReq.Sub(t.bodyRead).Seconds())
+	if !t.firstReq.IsZero() {
+		m.overhead.WithLabelValues(app, "pre").Observe(t.pre().Seconds())
+	}
 	if tier != "none" {
 		m.overhead.WithLabelValues(app, "stream").Observe(t.filter.Seconds())
 	}
