@@ -229,7 +229,11 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxOut = hold.MaxOutputTokens()
 	}
 
-	s := g.serve(w, r, p, maxOut, chat != nil && chat.Stream, &t)
+	stream := chat != nil && chat.Stream
+	if chat == nil {
+		stream = streams(body)
+	}
+	s := g.serve(w, r, p, maxOut, stream, &t)
 	status, out, err := s.status, s.out, s.err
 	level := slog.LevelInfo
 	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start), "attempts", s.attempts)
@@ -254,6 +258,17 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// tell the client its response is incomplete.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// streams reads only the stream flag of a body that budgets-off mode does not parse, so
+// an unmetered stream still gets the stream header timeout. A body it cannot read is not
+// a stream.
+func streams(body []byte) bool {
+	var b struct {
+		Stream bool `json:"stream"`
+	}
+	json.Unmarshal(body, &b)
+	return b.Stream
 }
 
 // outcome is how a forwarded request ended. Budget settling switches on it, so it alone

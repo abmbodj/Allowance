@@ -522,6 +522,25 @@ func TestUpstreamErrorsPassThrough(t *testing.T) {
 	}
 }
 
+func TestUnmeteredStreamGetsTheStreamHeaderTimeout(t *testing.T) {
+	release := make(chan struct{})
+	up := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-release
+	}))
+	cfg := config(up.URL)
+	cfg.Resilience.StreamHeaderTimeout = 200 * time.Millisecond
+	cfg.Resilience.HeaderTimeout = 10 * time.Second
+	gw := serve(t, gateway.New(cfg))
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	resp := post(t, t.Context(), gw, streamBody, authed)
+	if took := time.Since(start); resp.StatusCode != http.StatusGatewayTimeout || took > 2*time.Second {
+		t.Fatalf("status %d after %v, want 504 at the 200ms stream header timeout", resp.StatusCode, took)
+	}
+}
+
 func TestUpstreamDownIs502(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close()
