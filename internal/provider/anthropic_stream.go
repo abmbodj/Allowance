@@ -77,7 +77,8 @@ type anthropicDecoder struct {
 	cw           *openai.ChunkWriter
 	usage        anthropicUsage
 	finish       string
-	// final is set by message_delta, which carries the final output count.
+	// final is set once message_delta carries the final output count. message_start's
+	// output_tokens is a placeholder.
 	final, done bool
 }
 
@@ -128,6 +129,9 @@ func (d *anthropicDecoder) event(data []byte) ([]byte, error) {
 	if d.cw == nil && ev.Type != "message_start" && ev.Type != "ping" && ev.Type != "error" {
 		return nil, fmt.Errorf("anthropic sent %s before message_start", ev.Type)
 	}
+	if d.done && ev.Type != "ping" {
+		return nil, fmt.Errorf("anthropic sent %s after message_stop", ev.Type)
+	}
 	switch ev.Type {
 	case "message_start":
 		if d.cw != nil {
@@ -152,10 +156,11 @@ func (d *anthropicDecoder) event(data []byte) ([]byte, error) {
 		}
 		if ev.Usage != nil {
 			d.usage.merge(*ev.Usage)
+			d.final = ev.Usage.OutputTokens != nil
 		}
-		d.finish, d.final = finish, true
+		d.finish = finish
 	case "message_stop":
-		if !d.final || d.done {
+		if d.finish == "" {
 			return nil, errors.New("anthropic sent message_stop out of order")
 		}
 		d.done = true

@@ -61,6 +61,9 @@ func TestAnthropic_UsageMapping(t *testing.T) {
 			budget.Usage{}, false},
 		{"no input count", `{"output_tokens":1}`, `{"output_tokens":2}`, budget.Usage{}, false},
 		{"negative", `{"input_tokens":-1,"output_tokens":1}`, `{"output_tokens":2}`, budget.Usage{}, false},
+		// message_start's output_tokens is a placeholder, so only message_delta's count is final.
+		{"message_delta without usage", `{"input_tokens":5,"output_tokens":1}`, `null`, budget.Usage{}, false},
+		{"message_delta without an output count", `{"input_tokens":5,"output_tokens":1}`, `{"input_tokens":5}`, budget.Usage{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, u, ok, err := decode(t, provider.AnthropicDecoder("claude-haiku-4-5", true, false), anthropicStream(tc.start, tc.delta, "end_turn"), 5)
@@ -132,13 +135,14 @@ func TestAnthropic_ABrokenStreamIsAnError(t *testing.T) {
 		"a tool_use block":                strings.Replace(full, `"content_block":{"type":"text","text":""}`, `"content_block":{"type":"tool_use","id":"t","name":"f","input":{}}`, 1),
 		"a stop_reason it never asks for": strings.Replace(full, `"stop_reason":"end_turn"`, `"stop_reason":"tool_use"`, 1),
 		"not JSON":                        full[:stopAt] + "data: {\n\n",
+		"text after message_stop":         full + ev("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}`),
 	} {
 		if _, _, _, err := decode(t, provider.AnthropicDecoder("claude-haiku-4-5", true, false), upstream, 9); err == nil {
 			t.Errorf("%s: decoded without an error", name)
 		}
 	}
 	// Anthropic may add event types; they carry nothing to translate.
-	withNew := strings.Replace(full, "event: ping", "event: future\ndata: {\"type\":\"future\"}\n\nevent: ping", 1)
+	withNew := strings.Replace(full, "event: ping", "event: future\ndata: {\"type\":\"future\"}\n\nevent: ping", 1) + ev("ping", `{"type":"ping"}`)
 	if _, _, ok, err := decode(t, provider.AnthropicDecoder("claude-haiku-4-5", true, false), withNew, 9); err != nil || !ok {
 		t.Fatalf("an unknown event type broke the stream: %v", err)
 	}
