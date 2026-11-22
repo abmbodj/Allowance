@@ -3,16 +3,19 @@ package gateway
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/abmbodj/allowance/internal/breaker"
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/provider"
 )
@@ -35,21 +38,80 @@ func wroteRequest(r *http.Request, err error) {
 	}
 }
 
-// serveVia runs the loop over two targets, a primary and its fallback, through rt.
+// newLoop is a gateway whose plan falls back from provider openai, at primary.test, to
+// openai-b, at backup.test. Every attempt goes through rt.
+func newLoop(res Resilience, rt roundTrip) (*Gateway, plan) {
+	primary := provider.Endpoint{Kind: provider.OpenAI, BaseURL: "http://primary.test"}
+	backup := provider.Endpoint{Kind: provider.OpenAI, BaseURL: "http://backup.test"}
+	g := New(Config{Providers: map[string]provider.Endpoint{"openai": primary, "openai-b": backup}, Resilience: res, Metrics: prometheus.NewRegistry()})
+	g.client.Transport = rt
+	return g, plan{
+		{target: budget.Target{Provider: "openai", Model: "a"}, call: provider.Passthrough(primary, []byte(`{}`))},
+		{target: budget.Target{Provider: "openai-b", Model: "b"}, index: 1, call: provider.Passthrough(backup, []byte(`{}`))},
+	}
+}
+
+func serveOnce(g *Gateway, p plan) (*httptest.ResponseRecorder, served) {
+	w := httptest.NewRecorder()
+	s := g.serve(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), p, 0, true, &requestTimes{})
+	return w, s
+}
+
+// serveVia runs one request through a new loop and counts its attempts.
 func serveVia(t *testing.T, res Resilience, rt roundTrip) (*httptest.ResponseRecorder, served, int32) {
 	t.Helper()
-	e := provider.Endpoint{Kind: provider.OpenAI, BaseURL: "http://upstream.test"}
-	g := New(Config{Providers: map[string]provider.Endpoint{"openai": e}, Resilience: res, Metrics: prometheus.NewRegistry()})
 	var calls atomic.Int32
-	g.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+	g, p := newLoop(res, func(r *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		return rt(r)
 	})
-	call := provider.Passthrough(e, []byte(`{}`))
-	p := plan{{target: budget.Target{Provider: "openai", Model: "a"}, call: call}, {target: budget.Target{Provider: "openai", Model: "b"}, index: 1, call: call}}
-	w := httptest.NewRecorder()
-	s := g.serve(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), p, 0, true, &requestTimes{})
+	w, s := serveOnce(g, p)
 	return w, s, calls.Load()
+}
+
+func reply(code int) *http.Response {
+	return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}
+}
+
+// A 5xx on the primary moves on only to a fallback that would take the attempt. With the
+// backup's breaker open, the primary gets its retry instead.
+func TestServe_APrimary5xxStaysWhenTheFallbackIsOpen(t *testing.T) {
+	var primary, backup atomic.Int32
+	g, p := newLoop(Resilience{}, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "backup.test" {
+			backup.Add(1)
+			return reply(http.StatusOK), nil
+		}
+		if primary.Add(1) == 1 {
+			return reply(http.StatusServiceUnavailable), nil
+		}
+		return reply(http.StatusOK), nil
+	})
+	g.breakers["openai-b"].Block(time.Now().Add(time.Minute))
+	if w, s := serveOnce(g, p); w.Code != http.StatusOK || s.target.Provider != "openai" || primary.Load() != 2 || backup.Load() != 0 {
+		t.Fatalf("status %d from %s after %d primary and %d backup attempts, want the primary's retry to serve", w.Code, s.target.Provider, primary.Load(), backup.Load())
+	}
+}
+
+// The quick retry of a refused dial is one request's failure, so it counts once toward
+// opening the breaker.
+func TestServe_AQuickConnectRetryCountsOneFailure(t *testing.T) {
+	var primary atomic.Int32
+	g, p := newLoop(Resilience{Breaker: breaker.Config{Failures: 2}}, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "backup.test" {
+			return reply(http.StatusOK), nil
+		}
+		primary.Add(1)
+		return nil, errors.New("dial tcp: connection refused")
+	})
+	for i := range 2 {
+		if w, _ := serveOnce(g, p); w.Code != http.StatusOK {
+			t.Fatalf("request %d: status %d, want the backup's 200", i, w.Code)
+		}
+	}
+	if got := primary.Load(); got != 4 {
+		t.Fatalf("primary got %d attempts over two requests, want a dial and its quick retry for each", got)
+	}
 }
 
 // ctxBody reads as a real response body does once its request's context ends.

@@ -245,12 +245,19 @@ targets:
 				}
 				continue targets
 			}
-			ticket.Report(breaker.Failure)
 			s.err = err
-			if i < len(p)-1 {
-				// A connect error is most often a stale pooled connection, and the primary
-				// model is worth one quick retry.
-				if resp == nil && try == 0 && sleep(r, backoff(0)) {
+			fallback := g.ready(p[i+1:])
+			// A connect error is most often a stale pooled connection, and the primary model
+			// is worth one quick retry. That retry's own report counts the request, so the
+			// breaker counts it once. A probe is reported at once: its breaker allows no retry.
+			quick := fallback && resp == nil && try == 0
+			if quick && !ticket.Probe() {
+				ticket.Report(breaker.Neutral)
+			} else {
+				ticket.Report(breaker.Failure)
+			}
+			if fallback {
+				if quick && sleep(r, backoff(0)) {
 					continue
 				}
 				continue targets
@@ -288,6 +295,16 @@ targets:
 	errUpstream.write(w)
 	s.status, s.out = errUpstream.status, outcomeUpstreamUnavailable
 	return s
+}
+
+// ready is true when some target in rest would take an attempt now.
+func (g *Gateway) ready(rest plan) bool {
+	for _, pl := range rest {
+		if g.breakers[pl.target.Provider].Ready() {
+			return true
+		}
+	}
+	return false
 }
 
 // do sends one attempt. Its context ends when the returned timer fires, which the caller
