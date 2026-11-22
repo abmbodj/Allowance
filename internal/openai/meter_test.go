@@ -13,10 +13,10 @@ func feed(m *Meter, upstream string, size int) string {
 	var out strings.Builder
 	for len(upstream) > 0 {
 		n := min(size, len(upstream))
-		out.Write(m.Filter([]byte(upstream[:n])))
+		out.Write(m.filter([]byte(upstream[:n])))
 		upstream = upstream[n:]
 	}
-	out.Write(m.End())
+	out.Write(m.end())
 	return out.String()
 }
 

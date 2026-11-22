@@ -20,6 +20,7 @@ import (
 
 	"github.com/abmbodj/allowance/internal/gateway"
 	"github.com/abmbodj/allowance/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/provider"
 )
 
 const (
@@ -36,10 +37,9 @@ func serve(t *testing.T, h http.Handler) *httptest.Server {
 
 func config(upstreamURL string) gateway.Config {
 	return gateway.Config{
-		UpstreamBaseURL: upstreamURL,
-		UpstreamKey:     upstreamKey,
-		AppKeys:         map[string]string{appKey: "riven", "locy-app-secret": "locy"},
-		Metrics:         prometheus.NewRegistry(),
+		Providers: map[string]provider.Endpoint{"openai": {Kind: provider.OpenAI, BaseURL: upstreamURL, Key: upstreamKey}},
+		AppKeys:   map[string]string{appKey: "riven", "locy-app-secret": "locy"},
+		Metrics:   prometheus.NewRegistry(),
 	}
 }
 

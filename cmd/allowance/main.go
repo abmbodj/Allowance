@@ -22,6 +22,7 @@ import (
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
 	"github.com/abmbodj/allowance/internal/ledger"
+	"github.com/abmbodj/allowance/internal/provider"
 )
 
 func main() {
@@ -44,7 +45,7 @@ func main() {
 		slog.Warn("BUDGETS DISABLED: REDIS_URL and ALLOWANCE_POLICY are unset, so requests pass through with no spend limit")
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cfg.Budget, cfg.Policy, err = openBudget(ctx, redisURL, policyPath, cfg.AppKeys)
+		cfg.Budget, cfg.Policy, err = openBudget(ctx, redisURL, policyPath, cfg)
 		cancel()
 		if err != nil {
 			slog.Error("budget setup failed", "err", err)
@@ -102,7 +103,7 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway listening", "addr", addr, "metrics", metricsAddr, "ledger", cfg.Ledger != nil, "upstream", cfg.UpstreamBaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
+	slog.Info("gateway listening", "addr", addr, "metrics", metricsAddr, "ledger", cfg.Ledger != nil, "upstream", cfg.Providers["openai"].BaseURL, "apps", len(cfg.AppKeys), "budgets", cfg.Budget != nil)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
@@ -137,18 +138,20 @@ func drain(srv *http.Server, wait func(context.Context) error, serverTimeout, se
 }
 
 func loadConfig(getenv func(string) string) (string, gateway.Config, error) {
-	cfg := gateway.Config{
-		UpstreamBaseURL: cmp.Or(getenv("OPENAI_BASE_URL"), "https://api.openai.com"),
-		UpstreamKey:     getenv("OPENAI_API_KEY"),
+	openAI := provider.Endpoint{
+		Kind:    provider.OpenAI,
+		BaseURL: cmp.Or(getenv("OPENAI_BASE_URL"), "https://api.openai.com"),
+		Key:     getenv("OPENAI_API_KEY"),
 	}
-	u, err := url.Parse(cfg.UpstreamBaseURL)
+	cfg := gateway.Config{Providers: map[string]provider.Endpoint{"openai": openAI}}
+	u, err := url.Parse(openAI.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an http(s) URL, got %q", cfg.UpstreamBaseURL)
+		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an http(s) URL, got %q", openAI.BaseURL)
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an origin such as https://api.openai.com, got %q: drop the path, query and fragment because the gateway appends /v1/chat/completions", cfg.UpstreamBaseURL)
+		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an origin such as https://api.openai.com, got %q: drop the path, query and fragment because the gateway appends /v1/chat/completions", openAI.BaseURL)
 	}
-	if cfg.UpstreamKey == "" {
+	if openAI.Key == "" {
 		return "", cfg, errors.New("OPENAI_API_KEY is required")
 	}
 	cfg.AppKeys, err = parseAppKeys(getenv("GATEWAY_APP_KEYS"))
@@ -197,7 +200,7 @@ func loadLedgerEnv(getenv func(string) string, budgets bool) (string, error) {
 
 // openBudget loads the policy and connects to Redis, failing on anything that would let a
 // request through unbudgeted or let Redis drop a charge.
-func openBudget(ctx context.Context, redisURL, policyPath string, appKeys map[string]string) (*budget.Budget, *budget.Policy, error) {
+func openBudget(ctx context.Context, redisURL, policyPath string, cfg gateway.Config) (*budget.Budget, *budget.Policy, error) {
 	data, err := os.ReadFile(policyPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ALLOWANCE_POLICY: %w", err)
@@ -206,9 +209,14 @@ func openBudget(ctx context.Context, redisURL, policyPath string, appKeys map[st
 	if err != nil {
 		return nil, nil, fmt.Errorf("ALLOWANCE_POLICY %s: %w", policyPath, err)
 	}
-	for _, app := range appKeys {
+	for _, app := range cfg.AppKeys {
 		if !policy.HasApp(app) {
 			return nil, nil, fmt.Errorf("GATEWAY_APP_KEYS names app %q, which has no entry under apps in %s", app, policyPath)
+		}
+	}
+	for _, name := range policy.Providers() {
+		if _, ok := cfg.Providers[name]; !ok {
+			return nil, nil, fmt.Errorf("%s prices models on provider %q, which has no configured endpoint", policyPath, name)
 		}
 	}
 	opt, err := redis.ParseURL(redisURL)
