@@ -125,8 +125,10 @@ gw := newTestGateway(t, gateway.Config{
 results := runLoad(t, gw, 32 /*workers*/, 3*time.Second, func(elapsed time.Duration) {
     if elapsed > time.Second { killOnce(primary) }         // CloseClientConnections, then Close
 })
-// Every request that started after the kill succeeded, through anthropic.
-// Requests in flight at the kill either succeeded or ended committed-and-truncated (charged Reserved).
+// Every request that started 50ms or more after the kill succeeded, through anthropic. The grace
+// covers a pooled connection the kill has not yet reset.
+// Requests in flight at the kill either succeeded, ended committed-and-truncated, or got 504
+// upstream_no_response (both charged Reserved).
 // OpenAI attempts after the kill <= breaker threshold + probes.
 // sum(ledger.charged_nanos) == Redis day counter; no row settled "overran"; served rows priced at their model.
 t.Logf("success ratio during outage: %.2f%%", results.okRatio()*100)  // the resume number
@@ -492,7 +494,7 @@ const (
 	committed   class = iota // 2xx headers: stop, relay
 	final                    // client 4xx: relay the error, charge nothing
 	retry                    // proven unbilled: connect error, 5xx, 529, 401/403
-	shed                     // 429: proven unbilled, block the endpoint, go to the next target
+	shed                     // 429: proven unbilled, block the endpoint if throttled, go to the next target
 	noResponse               // request written, no headers in time or connection lost: maybe billed, stop
 )
 
@@ -563,7 +565,7 @@ serve(w, r, plan, maxOut):
       resp, err := client.Do(req)                                   // wrote set by httptrace
       switch classify(wrote, resp, err):
       case committed:
-        ticket.Report(Success)
+        if ticket.Probe(): ticket.Report(Success)                   // a probe is reported at headers; see note
         hdr := p.call.Header(resp.Header); hdr.Set("X-Allowance-Provider", ...); hdr.Set("X-Allowance-Model", ...)
         //  ---- COMMIT POINT: 2xx headers received from the provider. ----
         //  From here this attempt is the request's only billable attempt. No retry, no
@@ -571,7 +573,7 @@ serve(w, r, plan, maxOut):
         //  line goes to the client now. For a non-stream translated response, nothing goes
         //  to the client until Aggregate's End, so a broken body still gets a clean 502.
         s := relay(w, r, resp, p.call.NewDecoder(), t)              // M3's forward loop, with idle timer
-        if s.out == truncated: br.Failure()             // ticket already reported; see note
+        report the ticket: Failure if truncated, else Success; a probe's truncation is br.Failure()
         return s with target, idx, attempts
       case final:                                                   // 400, 404, 413, 422: client's problem
         ticket.Report(Neutral)
@@ -584,15 +586,17 @@ serve(w, r, plan, maxOut):
         return served{out: upstream_no_response}                    // Reserved; loop ends here
       case shed:                                                    // 429
         ticket.Report(Neutral)
-        br.Block(now + max(retryAfter(resp.Header), 1s))
+        if throttled(resp.Header): br.Block(now + max(retryAfter(resp.Header), 1s))
+        // throttled: Retry-After, or x-ratelimit-remaining-requests or -tokens at 0. Any
+        // other 429 is about this request alone, such as one too large for the TPM limit.
         drain and close body; last = {status: 429}
         break                                                       // next target now, no wait
       case retry:                                                   // connect error, 5xx, 529, 401, 403
-        ticket.Report(Failure)
         drain and close body; last = {status or 0}
-        hasFallback := idx < len(plan)-1
-        if hasFallback and isConnectError(err) and try == 0:        // pooled-connection blip: one quick retry
-          sleep(backoff(0)) or return client_gone; continue
+        hasFallback := some later target's breaker is Ready()       // not merely a later target
+        quick := hasFallback and isConnectError(err) and try == 0   // pooled-connection blip: one quick retry
+        ticket.Report(Neutral if quick and not a probe, else Failure)  // the retry's report counts the request once
+        if quick: sleep(backoff(0)) or return client_gone; continue
         if hasFallback: break                                       // 5xx/529/auth: take the fallback now
         wait := max(backoff(try), retryAfter(resp))
         if wait > 5s or now+wait-first > RetryWindow: goto exhausted
@@ -606,7 +610,7 @@ serve(w, r, plan, maxOut):
     return served{out: upstream_unavailable or ok-with-non-2xx}     // Nothing: every attempt proven unbilled
 ```
 
-The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (429), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
+The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Available means a later target's breaker would take the attempt now, so a primary 5xx with every fallback open retries the primary instead of giving up. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (a 429 that says the endpoint is throttled), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
 
 A single-target route, which includes every implicit route and budgets-off mode, is its own last target. So unlike M3 it retries a connect error, a 5xx, a 401 or a 403 once, after a jittered backoff or a `Retry-After` of at most 5s, inside the 20s retry window. This is intended: each of those attempts is proven unbilled, and a second try often clears a transient 5xx. A 401 or 403 rarely clears, and the second try costs at most one backoff.
 
@@ -625,7 +629,7 @@ Timeouts, all in one place (`Resilience` defaults):
 
 The transport's global `ResponseHeaderTimeout` goes away. The per-attempt timer replaces it, because the right value depends on the call.
 
-Note on the ticket after commit: `Report` runs once, at headers, with Success. A truncation after commit is a separate signal: `relay` calls `br.Failure()`, a second, ticketless method that only counts in Closed. That way a provider dying mid-stream can still open the breaker.
+Note on the ticket after commit: 2xx headers alone do not prove a healthy provider, and a Success at headers would reset the failure count, so a provider that always dies mid-stream would never open its breaker. A committed ticket is therefore reported when the relay ends: Success for a body read to its end, even for a departed client, and Failure for a truncation. A probe is the exception. It holds every other attempt off the endpoint until it is reported, so it reports Success at headers, and a truncation after that calls `br.Failure()`, the ticketless method that only counts in Closed.
 
 ---
 
@@ -684,7 +688,7 @@ Each PR passes CI alone (gofmt, vet, `go test -race`), changes behavior in one d
 2. **breaker package** (~220). Pure, injected clock. Tests cover the threshold, a probe's single-flight, cooldown doubling, Block, and stale tickets.
 3. **provider package with the OpenAI adapter; gateway relays through Decoder** (~300). `Config.Providers` replaces `UpstreamBaseURL`/`UpstreamKey`, `main` reads the env, and `forward` becomes `relay`. Still one attempt, so behavior does not change. Existing gateway tests pass with an edited config literal.
 4. **attempt loop** (~400, built as three PRs: plan and reservation, the loop with `upstream_no_response` and migration 0002, then breakers and the kill-primary test). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
-5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
+5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test lands in PR 4 with its ledger and Redis agreement assertions, and gains the bound on OpenAI attempts after the kill here, from `allowance_attempts_total`.
 6. **openai.Prompt, ChunkWriter, Aggregate** (~300). Typed prompt decoding and the shared OpenAI chunk encoder and aggregator, tested against the existing mock's OpenAI stream.
 7. **Anthropic adapter and mock** (~400). Prepare (allowlist and translation), the SSE decoder, usage mapping, and the mock's `/v1/messages`. Table tests for every ineligible feature.
 8. **Gemini adapter and mock** (~380). The same shape.

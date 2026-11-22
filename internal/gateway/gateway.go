@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/abmbodj/allowance/internal/breaker"
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/ledger"
 	"github.com/abmbodj/allowance/internal/openai"
@@ -69,6 +70,7 @@ type Gateway struct {
 	ledger          *ledger.Writer
 	providers       map[string]provider.Endpoint
 	adapters        map[string]provider.Adapter
+	breakers        map[string]*breaker.Breaker
 	resilience      Resilience
 	appKeys         []appKey
 	bodyReadTimeout time.Duration
@@ -81,6 +83,7 @@ func New(cfg Config) *Gateway {
 	g := &Gateway{
 		providers:       cfg.Providers,
 		adapters:        map[string]provider.Adapter{},
+		breakers:        map[string]*breaker.Breaker{},
 		resilience:      cfg.Resilience.withDefaults(),
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
 		budget:          cfg.Budget,
@@ -99,6 +102,7 @@ func New(cfg Config) *Gateway {
 	}
 	for name, e := range cfg.Providers {
 		g.adapters[name] = provider.New(e)
+		g.breakers[name] = breaker.New(cfg.Resilience.Breaker)
 	}
 
 	g.mux = http.NewServeMux()
@@ -381,6 +385,8 @@ var (
 	errRequestTimeout = &apiError{http.StatusRequestTimeout, "invalid_request_error", "request_timeout", "Timed out reading the request body."}
 	errUpstream       = &apiError{http.StatusBadGateway, "api_error", "upstream_unavailable", "The upstream provider could not be reached."}
 	errNoResponse     = &apiError{http.StatusGatewayTimeout, "api_error", "upstream_no_response", "The upstream provider took the request and did not answer."}
+	// errProvidersUnavailable means every eligible provider's breaker is open.
+	errProvidersUnavailable = &apiError{http.StatusServiceUnavailable, "api_error", "providers_unavailable", "Every provider that can serve this request is unavailable."}
 )
 
 func (e *apiError) write(w http.ResponseWriter) {

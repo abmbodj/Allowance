@@ -1,21 +1,28 @@
 package gateway_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/ledger"
+	"github.com/abmbodj/allowance/internal/mockprovider"
 	"github.com/abmbodj/allowance/internal/provider"
 )
 
@@ -113,7 +120,7 @@ func TestFallback_ProvenUnbilledFailuresMoveToTheBackupAtItsPrice(t *testing.T) 
 	}{
 		{"5xx takes the fallback at once", status(503), 2, 2},
 		{"401 means the gateway's key is bad there", status(401), 2, 2},
-		{"429 takes the fallback at once", status(429, "Retry-After", "30"), 2, 2},
+		{"429 blocks the primary until Retry-After", status(429, "Retry-After", "30"), 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rdb := newRedis(t, redisURL(t))
@@ -262,5 +269,318 @@ func TestFallback_StalledErrorBodyEndsAtTheHeaderTimeout(t *testing.T) {
 	}
 	if body := <-backup.bodies; body["model"] != "mini-b" {
 		t.Fatalf("backup got model %v", body["model"])
+	}
+}
+
+// A provider that sends 2xx headers and then always dies mid-stream is failing, however
+// healthy its headers look, so it trips its breaker and traffic moves to the backup.
+func TestFallback_StreamsThatAlwaysBreakOpenTheBreaker(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	truncate := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	}}
+	backup := newUsageUpstream()
+	cfg := fallbackConfig(t, serve(t, truncate).URL, serve(t, backup).URL, rdb)
+	cfg.Resilience.Breaker.Failures = 3
+	gw := serve(t, gateway.New(cfg))
+	user := newUser(t)
+
+	for i := range 3 {
+		resp := post(t, t.Context(), gw, fallbackStream, user)
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatalf("request %d read a truncated stream without an error", i)
+		}
+	}
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Allowance-Provider") != "openai-b" {
+		t.Fatalf("status %d from %q, read error %v, want the backup to serve once the primary's breaker opened", resp.StatusCode, resp.Header.Get("X-Allowance-Provider"), err)
+	}
+	if got := truncate.calls.Load(); got != 3 {
+		t.Fatalf("primary got %d attempts, want 3 before its breaker opened", got)
+	}
+}
+
+// A 429 blocks the endpoint for everyone only when it says the endpoint is throttled. A
+// 429 about one request, such as one too large for the tokens-per-minute limit, is that
+// request's answer alone.
+func TestFallback_OneRequestsRateLimitDoesNotBlockOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		header  []string
+		blocked bool
+	}{
+		{"a 429 about the request", nil, false},
+		{"a 429 with Retry-After", []string{"Retry-After", "30"}, true},
+		{"a 429 with the request limit spent", []string{"X-Ratelimit-Remaining-Requests", "0"}, true},
+		{"a 429 with the token limit spent", []string{"X-Ratelimit-Remaining-Tokens", "0"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			up := &counting{h: func(w http.ResponseWriter, r *http.Request) {
+				if n.Add(1) == 1 {
+					status(http.StatusTooManyRequests, tc.header...).h(w, r)
+					return
+				}
+				mockprovider.New(mockprovider.Config{Chunks: 1}).ServeHTTP(w, r)
+			}}
+			gw := serve(t, gateway.New(config(serve(t, up).URL)))
+
+			if resp := post(t, t.Context(), gw, chatBody, authed); resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("first user got %d, want its 429 relayed", resp.StatusCode)
+			}
+			other := map[string]string{"Authorization": "Bearer " + appKey, "X-End-User-ID": "user-2"}
+			resp := post(t, t.Context(), gw, chatBody, other)
+			if blocked := resp.StatusCode == http.StatusServiceUnavailable; blocked != tc.blocked || (!blocked && resp.StatusCode != http.StatusOK) {
+				t.Fatalf("second user got %d after %d upstream calls, want blocked %v", resp.StatusCode, up.calls.Load(), tc.blocked)
+			}
+		})
+	}
+}
+
+func TestFallback_EveryBreakerOpenIs503WithoutAnAttempt(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	primary, backup := status(503), status(503)
+	cfg := fallbackConfig(t, serve(t, primary).URL, serve(t, backup).URL, rdb)
+	cfg.Resilience.Breaker.Failures = 1
+	reg := prometheus.NewRegistry()
+	cfg.Metrics = reg
+	gw := serve(t, gateway.New(cfg))
+	user := newUser(t)
+
+	if resp := post(t, t.Context(), gw, fallbackStream, user); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want the backup's 503 relayed", resp.StatusCode)
+	}
+	calls := primary.calls.Load() + backup.calls.Load()
+	resp := post(t, t.Context(), gw, fallbackStream, user)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "10" || decodeError(t, resp).Error.Code != "providers_unavailable" {
+		t.Fatalf("status %d Retry-After %q, want 503 providers_unavailable after 10s", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if got := primary.calls.Load() + backup.calls.Load(); got != calls {
+		t.Fatalf("%d attempts while every breaker was open", got-calls)
+	}
+	if sum, n := sample(t, reg, "allowance_gateway_overhead_seconds", map[string]string{"phase": "pre"}); n != 1 || sum < 0 {
+		t.Fatalf("pre overhead %vs over %d requests, want only the request that made attempts observed", sum, n)
+	}
+	waitCounter(t, rdb, user, 0)
+}
+
+// reads records the request ids that reached a mock's handler. A provider that read a
+// request may have billed it.
+type reads struct {
+	mu  sync.Mutex
+	ids map[string]int
+	h   http.Handler
+}
+
+func newReads(h http.Handler) *reads { return &reads{ids: map[string]int{}, h: h} }
+
+func (s *reads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var body struct{ User string }
+	json.Unmarshal(raw, &body)
+	s.mu.Lock()
+	s.ids[body.User]++
+	s.mu.Unlock()
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	s.h.ServeHTTP(w, r)
+}
+
+func (s *reads) counts() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.ids)
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestFallback_KillPrimary kills the primary mid-run, as a dead process looks: in-flight
+// streams break and new dials are refused. Requests keep succeeding through the backup,
+// no request is sent to the backup once the primary read it, the primary's breaker stops
+// the dials, each served row is priced at its own model, and the ledger and Redis agree
+// on every charge.
+func TestFallback_KillPrimary(t *testing.T) {
+	ctx := context.Background()
+	dbURL := migratedPostgres(t)
+	rdb := newRedis(t, redisURL(t))
+	// The primary's TTFB leaves requests it has read but not yet answered at the kill.
+	primaryReads := newReads(mockprovider.New(mockprovider.Config{TTFB: 20 * time.Millisecond, Chunks: 8, ChunkDelay: 5 * time.Millisecond}))
+	backupReads := newReads(mockprovider.New(mockprovider.Config{Chunks: 8, ChunkDelay: 5 * time.Millisecond}))
+	primary := httptest.NewServer(primaryReads)
+	t.Cleanup(primary.Close)
+	cfg := fallbackConfig(t, primary.URL, serve(t, backupReads).URL, rdb)
+	const failures = 5
+	cfg.Resilience.Breaker.Failures = failures
+	cfg.Metrics = prometheus.NewRegistry()
+	w, err := ledger.Open(ctx, dbURL, cfg.Metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Ledger = w
+	gw := gateway.New(cfg)
+	var killedAt, dialsAfterKill atomic.Int64
+	primaryHost := strings.TrimPrefix(primary.URL, "http://")
+	gateway.WrapTransport(gw, func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if k := killedAt.Load(); k != 0 && r.URL.Host == primaryHost && time.Now().UnixNano() > k {
+				dialsAfterKill.Add(1)
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	srv := serve(t, gw)
+
+	type result struct {
+		start, end time.Time
+		status     int
+		err        error
+	}
+	const workers, run, killAt = 16, 2 * time.Second, 700 * time.Millisecond
+	var (
+		mu      sync.Mutex
+		results []result
+		users   []string
+		wg      sync.WaitGroup
+	)
+	begin := time.Now()
+	for i := range workers {
+		user := fmt.Sprintf("kill-%d-%d", i, begin.UnixNano())
+		users = append(users, user)
+		wg.Go(func() {
+			for n := 0; time.Since(begin) < run; n++ {
+				r := result{start: time.Now()}
+				body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true,"user":"%s-%d"}`, user, n)
+				req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+appKey)
+				req.Header.Set("X-End-User-ID", user)
+				resp, err := http.DefaultClient.Do(req)
+				if r.err = err; err == nil {
+					r.status = resp.StatusCode
+					_, r.err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+				}
+				r.end = time.Now()
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
+			}
+		})
+	}
+	time.Sleep(killAt)
+	killed := time.Now()
+	killedAt.Store(killed.UnixNano())
+	primary.CloseClientConnections()
+	primary.Close()
+	wg.Wait()
+
+	// A stale pooled connection can still take a write right at the kill, so requests
+	// count as after it once the client side has seen the connections close.
+	after := killed.Add(50 * time.Millisecond)
+	var ok, total, afterKill, inFlight int
+	for _, r := range results {
+		total++
+		good := r.err == nil && r.status == http.StatusOK
+		if good {
+			ok++
+		}
+		switch {
+		case r.start.After(after):
+			afterKill++
+			if !good {
+				t.Errorf("request started %v after the kill: status %d, err %v", r.start.Sub(killed), r.status, r.err)
+			}
+		case r.end.After(killed):
+			inFlight++
+			if !good && r.err == nil && r.status != http.StatusGatewayTimeout {
+				t.Errorf("request in flight at the kill: status %d, want ok, a broken stream or 504", r.status)
+			}
+		}
+	}
+	if afterKill == 0 {
+		t.Fatal("no request started after the kill")
+	}
+	t.Logf("%d requests, %d after the kill, %d in flight at it; success ratio %.2f%%", total, afterKill, inFlight, 100*float64(ok)/float64(total))
+
+	// Once a provider read a request, it may have billed it, so no other attempt follows.
+	primaryIDs, backupIDs := primaryReads.counts(), backupReads.counts()
+	for id, n := range primaryIDs {
+		if n > 1 || backupIDs[id] > 0 {
+			t.Errorf("request %s reached the primary %d times and the backup %d times after the primary read it", id, n, backupIDs[id])
+		}
+	}
+	for id, n := range backupIDs {
+		if n > 1 {
+			t.Errorf("request %s reached the backup %d times", id, n)
+		}
+	}
+	// Until the breaker opens, each request makes at most a dial and its quick retry, and
+	// at most one request per worker is out when the count reaches the threshold. The
+	// 10s cooldown sends no probe before the run ends.
+	got, bound := dialsAfterKill.Load(), int64(2*(failures+workers))
+	if got > bound {
+		t.Errorf("%d primary attempts after the kill, want at most %d: the breaker never stopped them", got, bound)
+	}
+	t.Logf("%d primary attempts after the kill, bound %d; %d requests read by the primary, %d by the backup", got, bound, len(primaryIDs), len(backupIDs))
+
+	if err := gw.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := w.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var rows, over, overran int
+	if err := conn.QueryRow(ctx, `select count(*), count(*) filter (where charged_nanos > reserved_nanos), count(*) filter (where settle <> 'settled')
+from allowance.requests where end_user = any($1)`, users).Scan(&rows, &over, &overran); err != nil {
+		t.Fatal(err)
+	}
+	if rows != total || over != 0 || overran != 0 {
+		t.Fatalf("%d ledger rows for %d requests, %d charged above their reservation, %d not settled cleanly", rows, total, over, overran)
+	}
+	// Nanos per token at fallbackPolicy's prices: input, cached input, output.
+	prices := map[string][3]int64{"gpt-5.4-mini": {1000, 500, 2000}, "mini-b": {3000, 1000, 4000}}
+	served := map[string]int{}
+	actual, err := conn.Query(ctx, `select model, input_tokens, cached_input_tokens, output_tokens, charged_nanos
+from allowance.requests where end_user = any($1) and charge = 'actual'`, users)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for actual.Next() {
+		var model string
+		var input, cached, output, charged int64
+		if err := actual.Scan(&model, &input, &cached, &output, &charged); err != nil {
+			t.Fatal(err)
+		}
+		p, known := prices[model]
+		if want := input*p[0] + cached*p[1] + output*p[2]; !known || charged != want {
+			t.Errorf("row served by %s with usage %d/%d/%d charged %d, want %d at its own price", model, input, cached, output, charged, want)
+		}
+		served[model]++
+	}
+	if err := actual.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if served["mini-b"] < afterKill {
+		t.Errorf("%d rows charged at the backup's price, want at least the %d requests after the kill", served["mini-b"], afterKill)
+	}
+	for _, user := range users {
+		var charged int64
+		if err := conn.QueryRow(ctx, `select coalesce(sum(charged_nanos), 0) from allowance.requests where end_user = $1`, user).Scan(&charged); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := dayCounter(t, rdb, "riven", map[string]string{"X-End-User-ID": user}); got != charged {
+			t.Errorf("user %s: Redis day counter %d, ledger charged %d", user, got, charged)
+		}
 	}
 }
