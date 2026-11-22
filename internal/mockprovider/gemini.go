@@ -11,6 +11,9 @@ type generateRequest struct {
 	Contents         json.RawMessage `json:"contents"`
 	GenerationConfig struct {
 		MaxOutputTokens *int `json:"maxOutputTokens"`
+		ThinkingConfig  *struct {
+			ThinkingBudget *int `json:"thinkingBudget"`
+		} `json:"thinkingConfig"`
 	} `json:"generationConfig"`
 }
 
@@ -25,7 +28,8 @@ type geminiUsage struct {
 // generate serves Gemini's generateContent and streamGenerateContent with the same
 // deterministic usage as the other routes: the prompt is len(contents)/4+1 tokens, of
 // which Config.CacheRead are cached, plus Config.Thoughts thinking tokens and one output
-// token per chunk.
+// token per chunk. As in Gemini 2.5, a thinkingBudget caps the thinking, and thinking
+// counts inside maxOutputTokens, so it can leave no room for an answer.
 func generate(cfg Config, w http.ResponseWriter, r *http.Request) {
 	model, method, _ := strings.Cut(r.PathValue("call"), ":")
 	stream := method == "streamGenerateContent"
@@ -42,14 +46,20 @@ func generate(cfg Config, w http.ResponseWriter, r *http.Request) {
 		geminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "contents is required")
 		return
 	}
-	n, finish := cfg.Chunks, "STOP"
-	if limit := req.GenerationConfig.MaxOutputTokens; limit != nil && *limit < n {
-		n, finish = *limit, "MAX_TOKENS"
+	n, thoughts, finish := cfg.Chunks, cfg.Thoughts, "STOP"
+	if tc := req.GenerationConfig.ThinkingConfig; tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget >= 0 {
+		thoughts = min(thoughts, *tc.ThinkingBudget)
+	}
+	if limit := req.GenerationConfig.MaxOutputTokens; limit != nil {
+		thoughts = min(thoughts, *limit)
+		if room := *limit - thoughts; room < n {
+			n, finish = room, "MAX_TOKENS"
+		}
 	}
 	prompt := len(req.Contents)/4 + 1
-	u := geminiUsage{PromptTokenCount: prompt, CachedContentTokenCount: min(cfg.CacheRead, prompt), ThoughtsTokenCount: cfg.Thoughts}
+	u := geminiUsage{PromptTokenCount: prompt, CachedContentTokenCount: min(cfg.CacheRead, prompt), ThoughtsTokenCount: thoughts}
 	id := fmt.Sprintf("gemini-mock-%d", nextID.Add(1))
-	w.Header().Set("X-Mock-Usage", fmt.Sprintf("%d,%d", prompt, n+cfg.Thoughts))
+	w.Header().Set("X-Mock-Usage", fmt.Sprintf("%d,%d", prompt, n+thoughts))
 	if !sleep(r, cfg.TTFB) {
 		return
 	}
@@ -60,7 +70,7 @@ func generate(cfg Config, w http.ResponseWriter, r *http.Request) {
 		}
 		usage := u
 		usage.CandidatesTokenCount = out
-		usage.TotalTokenCount = prompt + out + cfg.Thoughts
+		usage.TotalTokenCount = prompt + out + thoughts
 		return map[string]any{"candidates": []any{cand}, "usageMetadata": usage, "modelVersion": model, "responseId": id}
 	}
 

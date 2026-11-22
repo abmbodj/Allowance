@@ -17,7 +17,8 @@ type Config struct {
 	// CacheRead and CacheWrite are prompt tokens the Anthropic route reports as cache reads
 	// and writes, capped by the prompt.
 	CacheRead, CacheWrite int
-	// Thoughts are thinking tokens the Gemini route reports apart from its output.
+	// Thoughts are thinking tokens the Gemini route reports apart from its output. They
+	// count inside maxOutputTokens, as in Gemini 2.5.
 	Thoughts int
 }
 

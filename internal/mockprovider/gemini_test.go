@@ -16,7 +16,12 @@ const generateBody = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"gen
 
 func postGenerate(t *testing.T, srv *httptest.Server, call string) *http.Response {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1beta/models/"+call, strings.NewReader(generateBody))
+	return postGenerateBody(t, srv, call, generateBody)
+}
+
+func postGenerateBody(t *testing.T, srv *httptest.Server, call, body string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1beta/models/"+call, strings.NewReader(body))
 	req.Header.Set("x-goog-api-key", "k")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -35,7 +40,7 @@ type generateResponse struct {
 }
 
 func TestGenerate_StreamsGeminiEventsWithCumulativeUsage(t *testing.T) {
-	srv := httptest.NewServer(mockprovider.New(mockprovider.Config{Chunks: 5, CacheRead: 4, Thoughts: 7}))
+	srv := httptest.NewServer(mockprovider.New(mockprovider.Config{Chunks: 5, CacheRead: 4, Thoughts: 1}))
 	defer srv.Close()
 	resp := postGenerate(t, srv, "gemini-2.5-flash:streamGenerateContent?alt=sse")
 	raw, _ := io.ReadAll(resp.Body)
@@ -51,17 +56,45 @@ func TestGenerate_StreamsGeminiEventsWithCumulativeUsage(t *testing.T) {
 		finish = append(finish, r.Candidates[0].FinishReason)
 		last = r
 	}
-	if strings.Join(text, "") != "tok0 tok1 tok2 " || strings.Join(finish, ",") != ",,MAX_TOKENS" {
+	if strings.Join(text, "") != "tok0 tok1 " || strings.Join(finish, ",") != ",MAX_TOKENS" {
 		t.Fatalf("text %q finish %q", text, finish)
 	}
-	want := map[string]int{"promptTokenCount": 11, "cachedContentTokenCount": 4, "candidatesTokenCount": 3, "thoughtsTokenCount": 7, "totalTokenCount": 21}
+	want := map[string]int{"promptTokenCount": 11, "cachedContentTokenCount": 4, "candidatesTokenCount": 2, "thoughtsTokenCount": 1, "totalTokenCount": 14}
 	for k, v := range want {
 		if last.UsageMetadata[k] != v {
 			t.Fatalf("usage %v, want %v", last.UsageMetadata, want)
 		}
 	}
-	if h := resp.Header.Get("X-Mock-Usage"); h != "11,10" {
-		t.Fatalf("X-Mock-Usage %q, want 11,10", h)
+	if h := resp.Header.Get("X-Mock-Usage"); h != "11,3" {
+		t.Fatalf("X-Mock-Usage %q, want 11,3", h)
+	}
+}
+
+// Gemini 2.5 thinks inside maxOutputTokens, so thinking can spend the whole limit and
+// leave an empty answer. A thinkingBudget of 0 turns thinking off.
+func TestGenerate_ThinkingCountsInsideMaxOutputTokens(t *testing.T) {
+	srv := httptest.NewServer(mockprovider.New(mockprovider.Config{Chunks: 5, Thoughts: 7}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		name, config, text   string
+		candidates, thoughts int
+	}{
+		{"thinking spends the limit", `{"maxOutputTokens":3}`, "", 0, 3},
+		{"thinking within its budget", `{"maxOutputTokens":3,"thinkingConfig":{"thinkingBudget":1}}`, "tok0 tok1 ", 2, 1},
+		{"thinking off", `{"maxOutputTokens":3,"thinkingConfig":{"thinkingBudget":0}}`, "tok0 tok1 tok2 ", 3, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":` + tc.config + `}`
+			var r generateResponse
+			if err := json.NewDecoder(postGenerateBody(t, srv, "gemini-2.5-flash:generateContent", body).Body).Decode(&r); err != nil {
+				t.Fatal(err)
+			}
+			u := r.UsageMetadata
+			if r.Candidates[0].Content.Parts[0].Text != tc.text || r.Candidates[0].FinishReason != "MAX_TOKENS" ||
+				u["candidatesTokenCount"] != tc.candidates || u["thoughtsTokenCount"] != tc.thoughts {
+				t.Fatalf("got %+v, want text %q with %d candidate and %d thinking tokens", r, tc.text, tc.candidates, tc.thoughts)
+			}
+		})
 	}
 }
 
