@@ -14,7 +14,10 @@ import (
 
 type Kind string
 
-const OpenAI Kind = "openai"
+const (
+	OpenAI    Kind = "openai"
+	Anthropic Kind = "anthropic"
+)
 
 // Endpoint is one configured provider account. Several endpoints may share a Kind, such
 // as a second OpenAI-compatible account.
@@ -52,6 +55,8 @@ func New(e Endpoint) Adapter {
 	switch e.Kind {
 	case OpenAI:
 		return openAI{e}
+	case Anthropic:
+		return anthropic{e}
 	}
 	panic("provider: unknown kind " + string(e.Kind))
 }

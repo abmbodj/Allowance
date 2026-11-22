@@ -54,6 +54,9 @@ type Chat struct {
 	bodyBytes, imageBytes, images, segments int64
 }
 
+// N is how many choices the client asked for.
+func (c *Chat) N() int64 { return c.n }
+
 // HideUsage reports whether the client must not see the usage chunk the gateway forces.
 func (c *Chat) HideUsage() bool { return c.Stream && !c.IncludeUsage }
 
@@ -155,8 +158,8 @@ func ParseChat(body []byte) (*Chat, error) {
 	for _, k := range []string{"max_tokens", "max_completion_tokens"} {
 		var v int64
 		if o.get(k, &v) {
-			if v < 0 {
-				return nil, invalid(k, "must be at least 0")
+			if v < 1 {
+				return nil, invalid(k, "must be at least 1")
 			}
 			c.maxOut = &v
 		}
