@@ -2,9 +2,18 @@ package gateway
 
 import (
 	"testing"
+	"time"
 
 	"github.com/abmbodj/allowance/internal/budget"
 )
+
+func TestNewRow_NoAttemptHasNoPreOverhead(t *testing.T) {
+	start := time.Now()
+	times := requestTimes{start: start, bodyRead: start.Add(time.Millisecond), end: start.Add(2 * time.Millisecond), filter: time.Microsecond}
+	if got := newRow(requestFacts{times: times}, budget.Receipt{}).Overhead; got != time.Microsecond {
+		t.Fatalf("overhead %v for a request no attempt left, want only the metering time", got)
+	}
+}
 
 func TestNewRow_UsageThatSettleKeptAsReservedIsLabelledReserved(t *testing.T) {
 	rec := budget.Receipt{HoldID: "0123456789abcdef0123456789abcdef", Tier: "free", Reserved: 300, Charged: 300, Result: budget.Settled}

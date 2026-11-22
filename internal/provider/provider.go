@@ -42,6 +42,8 @@ type Call interface {
 	// Header is what the gateway sends the client with the upstream's response, before the
 	// gateway drops hop-by-hop and account headers.
 	Header(upstream http.Header) http.Header
+	// ErrorBody turns a final non-2xx upstream body into an OpenAI-shaped error body.
+	ErrorBody(status int, body []byte) []byte
 }
 
 // New returns e's adapter. main validates the endpoint, so an unknown Kind panics.

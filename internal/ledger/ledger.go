@@ -28,7 +28,7 @@ type Row struct {
 	Model         string
 	Stream        bool
 	Status        int    // HTTP status sent to the client, 0 if none
-	Outcome       string // ok | client_gone | upstream_unavailable | upstream_truncated
+	Outcome       string // ok | client_gone | upstream_unavailable | upstream_truncated | upstream_no_response
 	Charge        string // actual | nothing | reserved
 	Settle        string // settled | overran | expired | unconfirmed
 	Usage         *budget.Usage

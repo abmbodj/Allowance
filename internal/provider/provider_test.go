@@ -45,6 +45,10 @@ func TestOpenAI_RequestTargetsTheModelWithTheHoldsLimit(t *testing.T) {
 		if got := req.Header.Get("Authorization"); got != "Bearer sk-b" {
 			t.Fatalf("attempt %d: Authorization %q", attempt, got)
 		}
+		// With either header net/http replays a written POST on its own, a second bill.
+		if req.Header.Get("Idempotency-Key") != "" || req.Header.Get("X-Idempotency-Key") != "" {
+			t.Fatalf("attempt %d carries an idempotency key", attempt)
+		}
 		body := readBody(t, req)
 		if body["model"] != "gpt-5.4-mini" || body["max_completion_tokens"] != 64.0 || body["max_tokens"] != nil {
 			t.Fatalf("attempt %d: body %v, want the target model and the hold's limit only", attempt, body)

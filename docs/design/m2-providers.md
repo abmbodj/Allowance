@@ -442,8 +442,8 @@ type Config struct {
 
 type Resilience struct {
 	StreamHeaderTimeout time.Duration // request written -> 2xx headers, streams and translated providers. Default 30s.
-	HeaderTimeout       time.Duration // the same for OpenAI non-stream. Default 5m.
-	IdleTimeout         time.Duration // between body reads after commit. Default 60s.
+	HeaderTimeout       time.Duration // the same for OpenAI non-stream. Default 10m, as M3 and the OpenAI SDK.
+	IdleTimeout         time.Duration // one upstream body read after commit. Default 2m: reasoning streams can be silent.
 	RetryWindow         time.Duration // no new attempt starts after this since the first. Default 20s.
 	MaxAttempts         int           // across all targets. Default 4.
 	TriesPerTarget      int           // Default 2.
@@ -476,6 +476,7 @@ type served struct {
 	err      error
 	// committedToClient is true once any response byte reached the client, which only
 	// streams do before End. A truncated non-stream answer can still get a clean 502.
+	// It lands with the first translated adapter (PR 7); OpenAI relays bytes as they come.
 	committedToClient bool
 }
 
@@ -503,7 +504,7 @@ func classify(wrote bool, resp *http.Response, err error) class { panic("not imp
 func retryAfter(h http.Header, now time.Time) time.Duration { panic("not implemented") }
 
 // backoff is full jitter: rand in [0, min(1s, 100ms * 2^try)).
-func backoff(try int, rnd *rand.Rand) time.Duration { panic("not implemented") }
+func backoff(try int) time.Duration { panic("not implemented") }
 
 // settlement extends M3's table with the served model.
 func settlement(s served) (budget.Charge, string) { panic("not implemented") }
@@ -518,6 +519,11 @@ Settlement table (one switch in `settlement`):
 | Usage seen on the committed decoder | `Actual(served.target.Model, u)` |
 | No attempt reached a provider (`upstream_unavailable`, every breaker open), or the final status is non-2xx (client 4xx, or exhausted 5xx/429) | `Nothing` |
 | `upstream_no_response`, `upstream_truncated`, 2xx without usage, `client_gone` without usage | `Reserved` |
+
+Two known costs of this table, accepted for M2:
+
+- A 5xx counts as proven unbilled, but an intermediary's 502, 504 or 524 in front of a provider does not prove the model never ran. The fallback attempt is then a second possibly-billed attempt. The hold still covers the dearer target's worst case, so the budget cap holds, but the charge can under-count the provider's real bill. One run against real keys and an invoice can settle whether 504 and 524 should be `noResponse` instead.
+- `Reserved` keeps the whole hold, which is the dearest eligible target's worst case. A truncation or no-response on the cheap primary is therefore charged the route's dearest worst case, not the primary's. That over-charges the user and never the budget. A "served model's worst case" charge, capped by the hold, would fix it in a later PR.
 
 ---
 
@@ -539,7 +545,7 @@ Routes map[string][]string `yaml:"routes"` // NEW
 
 ## 4. The attempt loop
 
-Every attempt runs on `context.WithoutCancel(r.Context())` under the 15 minute `requestLifetime`, as in M3, so a client that leaves mid-attempt still lets the gateway read the usage. Each attempt also gets its own timer that cancels it. The timer is armed with the header timeout until headers arrive, then re-armed with `IdleTimeout` on every body read. `httptrace.ClientTrace.WroteRequest` sets `wrote`, and that flag is what separates "never reached the provider" from "maybe billed".
+Every attempt runs on `context.WithoutCancel(r.Context())` under the 15 minute `requestLifetime`, as in M3, so a client that leaves mid-attempt still lets the gateway read the usage. Each attempt also gets its own timer that cancels it. The timer is armed with the header timeout until headers arrive. At commit it stops, and from then on it runs with `IdleTimeout` only while a body read waits on the provider, so a client slow to take the stream never makes a healthy provider look stalled. If it fired as the 2xx headers came, the attempt is `noResponse`. `httptrace.ClientTrace.WroteRequest` sets `wrote`, and that flag is what separates "never reached the provider" from "maybe billed". It never goes back to false, and a timer that fires after `WroteHeaders` also counts as written, because an HTTP/2 cancel can return before `WroteRequest` reports. The one written error that is still `retry` is net/http's "server closed idle connection", its own signal that the server closed the pooled connection before the request. The transport's `IdleConnTimeout` is 30s, below common load balancer idle timeouts, so that race is rare. No request carries `Idempotency-Key`, which would let net/http replay a written POST below the loop.
 
 ```
 serve(w, r, plan, maxOut):
@@ -569,6 +575,7 @@ serve(w, r, plan, maxOut):
         return s with target, idx, attempts
       case final:                                                   // 400, 404, 413, 422: client's problem
         ticket.Report(Neutral)
+        if p is a fallback (route index > 0): last = {hidden}; break  // may be the fallback's own error, and can name its model
         write status + p.call.ErrorBody(status, body<=64KiB)
         return served{status, out: ok}                              // Nothing, as M3
       case noResponse:
@@ -592,12 +599,16 @@ serve(w, r, plan, maxOut):
         sleep(wait) or return client_gone if r.Context() ends
   exhausted:
     if allOpen: 503 providers_unavailable, Retry-After = min over plan of br.Until()-now; attempts = 0
-    else if last.status > 0: relay last provider error status as OpenAI error (502 for 5xx, 429 for 429)
+    else if last.status > 0 and not hidden: relay last provider error status and body through call.ErrorBody (M3 passes 5xx through, and its tests pin that)
+    // hidden: a 401 or 403, which describes the gateway's own key, or a fallback's client
+    // error. Those become 502 upstream_unavailable, and the log keeps the upstream status.
     else: 502 upstream_unavailable (errUpstream, as M3)
     return served{out: upstream_unavailable or ok-with-non-2xx}     // Nothing: every attempt proven unbilled
 ```
 
 The retry rule in words: a connect error on a target that has a fallback gets one quick retry after a jittered backoff of at most 100ms. A blip on a pooled connection is the common case, and the primary model is worth keeping. A 5xx or 529 with a fallback available moves to the fallback at once. Waiting with backoff happens only on the last eligible target. `Retry-After` is honored three ways: it blocks the endpoint's breaker (429), it sets the wait on the last target, and a value over 5s gives up rather than holding the client.
+
+A single-target route, which includes every implicit route and budgets-off mode, is its own last target. So unlike M3 it retries a connect error, a 5xx, a 401 or a 403 once, after a jittered backoff or a `Retry-After` of at most 5s, inside the 20s retry window. This is intended: each of those attempts is proven unbilled, and a second try often clears a transient 5xx. A 401 or 403 rarely clears, and the second try costs at most one backoff.
 
 Timeouts, all in one place (`Resilience` defaults):
 
@@ -606,8 +617,9 @@ Timeouts, all in one place (`Resilience` defaults):
 | Dial | 5s (transport) | attempt: `retry`, unbilled |
 | TLS handshake | 10s (transport) | attempt: `retry`, unbilled |
 | Request written -> headers, streams and Anthropic/Gemini (always streamed upstream) | 30s | attempt: `noResponse`, Reserved |
-| Request written -> headers, OpenAI non-stream | 5m | attempt: `noResponse`, Reserved |
-| Between body reads after commit | 60s | request: `upstream_truncated`, Reserved |
+| Request written -> headers, OpenAI non-stream | 10m (M3's value, the OpenAI SDK's request timeout) | attempt: `noResponse`, Reserved |
+| One upstream body read after commit (not the client's writes) | 2m (a reasoning model can stream nothing for over a minute) | request: `upstream_truncated`, Reserved |
+| Error body after non-2xx headers | the rest of the header timeout | attempt: classified by its status, the body dropped |
 | New attempts allowed | 20s since the first | loop: exhausted |
 | Whole request | 15m (`requestLifetime`, unchanged; `DefaultHoldTTL` still covers it) | request |
 
@@ -630,7 +642,7 @@ Every label is bounded by the policy or a fixed enum. `provider` is an endpoint 
 | `allowance_upstream_ttfb_seconds{provider,model,stream}` | `provider` added. Measured on the committed attempt only. |
 | tokens, cost, charged | `model` is the served model, so cost is at the price actually billed. |
 
-Ledger, migration `0002_routes.sql`:
+PR 4 ships `0002_no_response.sql`, which adds `upstream_no_response` to the outcome check so the loop's rows are accepted. It adds the check `not valid` and then validates it, so the scan does not hold inserts off. `ledger.Open` refuses a database whose check lacks that outcome, naming the file, because the writer would otherwise drop each such row as poison. Compose applies migrations only to an empty volume, so an existing database needs 0002 applied by hand before the gateway rolls. Ledger, migration `0003_routes.sql`:
 
 ```sql
 alter table allowance.requests
@@ -640,9 +652,6 @@ alter table allowance.requests
   add column target_index smallint not null default 0 check (target_index between 0 and 3);
 update allowance.requests set route = model, provider = 'openai' where route is null;
 alter table allowance.requests alter column route set not null, alter column provider set not null;
-alter table allowance.requests drop constraint requests_outcome_check,
-  add constraint requests_outcome_check check (outcome in
-    ('ok','client_gone','upstream_unavailable','upstream_truncated','upstream_no_response'));
 ```
 
 `Row` gains `Route`, `Provider`, `Attempts`, `TargetIndex`. `model` keeps its meaning of "the model whose price this row is charged at", which M4's queries already assume. One row per request still, keyed by the hold id, so `on conflict do nothing` stays the idempotency rule. The row records only the one billable attempt. Unbilled attempts show up in `attempts` and in `allowance_attempts_total`.
@@ -674,8 +683,8 @@ Each PR passes CI alone (gofmt, vet, `go test -race`), changes behavior in one d
 1. **budget: routes and multi-target reservations** (~350). `provider:` and `routes:` in the policy, `Route`, `Providers`, `Demand.Targets`, max-over-targets quote, `Actual(model, u)`, the hold's per-model prices. Differential test: settle at every target's worst case stays `<= reserved`. The gateway builds a one-target Demand, so behavior does not change.
 2. **breaker package** (~220). Pure, injected clock. Tests cover the threshold, a probe's single-flight, cooldown doubling, Block, and stale tickets.
 3. **provider package with the OpenAI adapter; gateway relays through Decoder** (~300). `Config.Providers` replaces `UpstreamBaseURL`/`UpstreamKey`, `main` reads the env, and `forward` becomes `relay`. Still one attempt, so behavior does not change. Existing gateway tests pass with an edited config literal.
-4. **attempt loop** (~400). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
-5. **ledger and metrics for routes** (~250). Migration 0002, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
+4. **attempt loop** (~400, built as three PRs: plan and reservation, the loop with `upstream_no_response` and migration 0002, then breakers and the kill-primary test). `plan`, `classify`, backoff, Retry-After, per-attempt header and idle timers, breakers, fallback across targets, `upstream_no_response`, and the new settlement row. Tests use two OpenAI-kind endpoints (`openai`, `openai-b`) on two mocks with faults. **This PR delivers the done criterion for OpenAI-to-OpenAI fallback**, including the kill-primary test.
+5. **ledger and metrics for routes** (~250). Migration 0003, the Row fields, the new metrics, the dashboard panel. The kill-primary test gains its ledger and Redis agreement assertions.
 6. **openai.Prompt, ChunkWriter, Aggregate** (~300). Typed prompt decoding and the shared OpenAI chunk encoder and aggregator, tested against the existing mock's OpenAI stream.
 7. **Anthropic adapter and mock** (~400). Prepare (allowlist and translation), the SSE decoder, usage mapping, and the mock's `/v1/messages`. Table tests for every ineligible feature.
 8. **Gemini adapter and mock** (~380). The same shape.

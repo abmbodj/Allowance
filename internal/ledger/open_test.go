@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -127,5 +128,35 @@ func TestOpen_RefusesAMissingTable(t *testing.T) {
 	_, err := Open(ctx, u.String(), prometheus.NewRegistry())
 	if err == nil || !strings.Contains(err.Error(), "migrations/0001_requests.sql") {
 		t.Fatalf("Open on a database without the table: %v, want an error naming the migration", err)
+	}
+}
+
+// Without 0002 every upstream_no_response row fails the outcome check and is dropped as
+// poison, so Open refuses that schema rather than lose the rows it charges in full.
+func TestOpen_RefusesASchemaWithoutNoResponse(t *testing.T) {
+	ctx := context.Background()
+	pool := execPool(t)
+	if _, err := pool.Exec(ctx, "drop database if exists v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "create database v1"); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(databaseURL(t))
+	u.Path = "/v1"
+	conn, err := pgx.Connect(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	sql, err := Migrations.ReadFile("migrations/0001_requests.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Open(ctx, u.String(), prometheus.NewRegistry()); err == nil || !strings.Contains(err.Error(), "migrations/0002_no_response.sql") {
+		t.Fatalf("Open on a database with only 0001: %v, want an error naming 0002", err)
 	}
 }

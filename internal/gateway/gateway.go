@@ -40,6 +40,8 @@ type Config struct {
 	// Budgets-off mode forwards to "openai". main checks that every name the policy uses
 	// is here.
 	Providers map[string]provider.Endpoint
+	// Resilience tunes retries, fallback and timeouts. The zero value is the defaults.
+	Resilience Resilience
 	// AppKeys maps an app's bearer key to the app's name.
 	AppKeys map[string]string
 	// BodyReadTimeout bounds reading the request body. Zero means 30 seconds.
@@ -67,6 +69,7 @@ type Gateway struct {
 	ledger          *ledger.Writer
 	providers       map[string]provider.Endpoint
 	adapters        map[string]provider.Adapter
+	resilience      Resilience
 	appKeys         []appKey
 	bodyReadTimeout time.Duration
 	client          *http.Client
@@ -78,6 +81,7 @@ func New(cfg Config) *Gateway {
 	g := &Gateway{
 		providers:       cfg.Providers,
 		adapters:        map[string]provider.Adapter{},
+		resilience:      cfg.Resilience.withDefaults(),
 		bodyReadTimeout: cmp.Or(cfg.BodyReadTimeout, 30*time.Second),
 		budget:          cfg.Budget,
 		policy:          cfg.Policy,
@@ -116,14 +120,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.Serv
 func (g *Gateway) Wait(ctx context.Context) error { return g.pending.wait(ctx) }
 
 // newTransport has no overall deadline because streamed completions can run for minutes.
+// Each attempt's own timer bounds the wait for headers, since the right value depends on
+// the call.
 func newTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	t.TLSHandshakeTimeout = 10 * time.Second
-	// Non-stream completions send headers only after generation finishes, so this matches
-	// the OpenAI SDK's 10 minute request timeout rather than a typical API timeout.
-	t.ResponseHeaderTimeout = 10 * time.Minute
 	t.MaxIdleConnsPerHost = 256
+	// Below the 60s idle timeout common to load balancers, so the gateway drops a pooled
+	// connection before the server does. A write that races the server's close and fails
+	// as a reset, not as a closed idle connection, is still charged as possibly billed.
+	// Never set Idempotency-Key: net/http would then replay a written POST below the
+	// attempt loop, which could bill it twice.
+	t.IdleConnTimeout = 30 * time.Second
 	return t
 }
 
@@ -220,18 +229,21 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxOut = hold.MaxOutputTokens()
 	}
 
-	// One attempt on the first eligible target until the attempt loop lands.
-	target := p[0].target
-	status, out, dec, err := g.forward(w, r, p[0].call, maxOut, &t)
+	stream := chat != nil && chat.Stream
+	if chat == nil {
+		stream = streams(body)
+	}
+	s := g.serve(w, r, p, maxOut, stream, &t)
+	status, out, err := s.status, s.out, s.err
 	level := slog.LevelInfo
-	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start))
+	attrs := append(who, "status", status, "outcome", out, "duration", t.end.Sub(t.start), "attempts", s.attempts)
 	if hold == nil {
 		g.metrics.observeRequest(caller.App, "none", "none", false, status, out, t)
 	} else {
-		g.metrics.observeRequest(caller.App, hold.Tier(), target.Model, chat.Stream, status, out, t)
-		charge, label := settlement(target.Model, status, out, dec)
-		attrs = append(attrs, "model", target.Model, "charge", label)
-		f := requestFacts{caller: caller, model: target.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
+		g.metrics.observeRequest(caller.App, hold.Tier(), s.target.Model, chat.Stream, status, out, t)
+		charge, label := settlement(s)
+		attrs = append(attrs, "model", s.target.Model, "provider", s.target.Provider, "charge", label)
+		f := requestFacts{caller: caller, model: s.target.Model, stream: chat.Stream, status: status, out: out, charge: label, times: t}
 		go func() {
 			defer g.pending.done()
 			g.finish(hold, charge, f)
@@ -248,6 +260,17 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// streams reads only the stream flag of a body that budgets-off mode does not parse, so
+// an unmetered stream still gets the stream header timeout. A body it cannot read is not
+// a stream.
+func streams(body []byte) bool {
+	var b struct {
+		Stream bool `json:"stream"`
+	}
+	json.Unmarshal(body, &b)
+	return b.Stream
+}
+
 // outcome is how a forwarded request ended. Budget settling switches on it, so it alone
 // decides whether the client got the whole upstream response.
 type outcome string
@@ -261,38 +284,10 @@ const (
 	outcomeUpstreamUnavailable outcome = "upstream_unavailable"
 	// outcomeUpstreamTruncated means the upstream failed mid-body, after it may have billed tokens.
 	outcomeUpstreamTruncated outcome = "upstream_truncated"
+	// outcomeUpstreamNoResponse means a provider took the request and never answered, so it
+	// may have billed it.
+	outcomeUpstreamNoResponse outcome = "upstream_no_response"
 )
-
-// forward makes one upstream attempt and relays its response. It returns the status sent
-// to the client (0 if none), how the request ended, the decoder that read the body (nil if
-// none arrived), and the upstream error behind an upstream outcome.
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, call provider.Call, maxOut int64, t *requestTimes) (int, outcome, openai.Decoder, error) {
-	defer func() { t.end = time.Now() }()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
-	defer cancel()
-	req, err := call.NewRequest(ctx, maxOut)
-	if err != nil {
-		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamUnavailable, nil, err
-	}
-	// The client's Accept reaches an upstream that speaks the client's format. A
-	// translating adapter sets its own.
-	if accept := r.Header.Get("Accept"); accept != "" && req.Header.Get("Accept") == "" {
-		req.Header.Set("Accept", accept)
-	}
-	t.upstreamReq = time.Now()
-	resp, err := g.client.Do(req)
-	if err != nil {
-		errUpstream.write(w)
-		return errUpstream.status, outcomeUpstreamUnavailable, nil, err
-	}
-	defer resp.Body.Close()
-	copyResponseHeaders(w.Header(), call.Header(resp.Header))
-	w.WriteHeader(resp.StatusCode)
-	dec := call.NewDecoder()
-	out, err := relay(w, r, resp.Body, dec, t)
-	return resp.StatusCode, out, dec, err
-}
 
 // relay copies a response body to the client through dec. A departed client doesn't stop
 // it: relay reads the body to the end so dec sees the usage report.
@@ -385,6 +380,7 @@ var (
 	errBadBody        = &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_body", "Could not read request body."}
 	errRequestTimeout = &apiError{http.StatusRequestTimeout, "invalid_request_error", "request_timeout", "Timed out reading the request body."}
 	errUpstream       = &apiError{http.StatusBadGateway, "api_error", "upstream_unavailable", "The upstream provider could not be reached."}
+	errNoResponse     = &apiError{http.StatusGatewayTimeout, "api_error", "upstream_no_response", "The upstream provider took the request and did not answer."}
 )
 
 func (e *apiError) write(w http.ResponseWriter) {

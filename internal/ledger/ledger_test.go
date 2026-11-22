@@ -179,9 +179,12 @@ func TestInsert_WritesEachRowOnce(t *testing.T) {
 	reserved.Outcome, reserved.Charge, reserved.Settle = "upstream_truncated", "reserved", "unconfirmed"
 	reserved.Usage, reserved.CostNanos, reserved.ChargedNanos = nil, nil, 300_000
 	reserved.BudgetMonth = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	batch := []Row{fullRow(), unknown, reserved}
+	noAnswer := fullRow()
+	noAnswer.Status, noAnswer.Outcome, noAnswer.Charge = 504, "upstream_no_response", "reserved"
+	noAnswer.Usage, noAnswer.CostNanos, noAnswer.TTFB, noAnswer.ChargedNanos = nil, nil, nil, 300_000
+	batch := []Row{fullRow(), unknown, reserved, noAnswer}
 
-	for i, want := range []int64{3, 0} {
+	for i, want := range []int64{4, 0} {
 		written, err := insert(ctx, pool, batch)
 		if err != nil || written != want {
 			t.Fatalf("insert %d wrote %d rows, err %v; want %d", i+1, written, err, want)
