@@ -60,6 +60,9 @@ type served struct {
 	out     outcome
 	decoder openai.Decoder
 	err     error
+	// committedToClient is set once the status line went to the client, with the first
+	// response byte. Before that a truncated answer can still become a clean 502.
+	committedToClient bool
 }
 
 // class is what one attempt's result allows next.
@@ -220,9 +223,15 @@ targets:
 				} else {
 					w.Header().Del("X-Allowance-Model")
 				}
-				w.WriteHeader(resp.StatusCode)
 				s.status, s.decoder = resp.StatusCode, pl.call.NewDecoder()
-				s.out, s.err = relay(w, r, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
+				s.out, s.committedToClient, s.err = relay(w, r, resp.StatusCode, idleBody{resp.Body, timer, res.IdleTimeout}, s.decoder, t)
+				if s.out == outcomeUpstreamTruncated && !s.committedToClient {
+					// Nothing reached the client yet, as with an aggregated answer, so it
+					// gets a clean error instead of a broken connection.
+					clear(w.Header())
+					errUpstream.write(w)
+					s.status = errUpstream.status
+				}
 				// Headers alone do not show a healthy provider: a body cut short is a failure,
 				// and one read to its end, even for a departed client, is a success.
 				switch {

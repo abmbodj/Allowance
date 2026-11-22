@@ -1,0 +1,122 @@
+package gateway_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/abmbodj/allowance/internal/budget"
+	"github.com/abmbodj/allowance/internal/gateway"
+	"github.com/abmbodj/allowance/internal/mockprovider"
+	"github.com/abmbodj/allowance/internal/provider"
+)
+
+// The route falls back from OpenAI to Anthropic, whose model prices cache writes above
+// its input.
+const anthropicPolicy = `
+models:
+  gpt-5.4-mini: {input: "1", cached_input: "0.5", output: "2", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+  claude-haiku-4-5: {provider: anthropic, input: "1", cached_input: "0.1", cache_write_input: "1.25", output: "5", image_token_cap: 1000, segment_overhead_tokens: 4, base_overhead_tokens: 3}
+routes:
+  gpt-5.4-mini: [gpt-5.4-mini, claude-haiku-4-5]
+apps:
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 100000, per: 1s, burst: 100000}
+        daily_cap: "10"
+        monthly_cap: "100"
+        completion_tokens: {default: 100, max: 100}
+        models: [gpt-5.4-mini]
+`
+
+func anthropicConfig(t *testing.T, primary, backup string, rdb *redis.Client) gateway.Config {
+	t.Helper()
+	policy, err := budget.ParsePolicy([]byte(anthropicPolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config(primary)
+	cfg.Providers["anthropic"] = provider.Endpoint{Kind: provider.Anthropic, BaseURL: backup, Key: "sk-ant"}
+	cfg.Policy, cfg.Budget = policy, budget.New(budget.Config{Redis: rdb, Policy: policy})
+	return cfg
+}
+
+func TestAnthropicFallback_ServesTheClientInOpenAIFormatAtTheServedPrice(t *testing.T) {
+	const chunks, read, write = 4, 3, 2
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream %v", stream), func(t *testing.T) {
+			rdb := newRedis(t, redisURL(t))
+			backup := mockprovider.New(mockprovider.Config{Chunks: chunks, CacheRead: read, CacheWrite: write})
+			gw := serve(t, gateway.New(anthropicConfig(t, serve(t, status(503)).URL, serve(t, backup).URL, rdb)))
+			user := newUser(t)
+
+			body := fmt.Sprintf(`{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":%v}`, stream)
+			resp := post(t, t.Context(), gw, body, user)
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Allowance-Provider") != "anthropic" || resp.Header.Get("X-Allowance-Model") != "claude-haiku-4-5" {
+				t.Fatalf("status %d from %q, err %v: %s", resp.StatusCode, resp.Header.Get("X-Allowance-Provider"), err, raw)
+			}
+			var content, model string
+			if stream {
+				for _, ev := range strings.Split(strings.TrimSpace(string(raw)), "\n\n") {
+					var c struct {
+						Model   string
+						Choices []struct{ Delta struct{ Content string } }
+					}
+					if json.Unmarshal([]byte(strings.TrimPrefix(ev, "data: ")), &c) == nil {
+						model = c.Model
+						for _, ch := range c.Choices {
+							content += ch.Delta.Content
+						}
+					}
+				}
+			} else {
+				var c struct {
+					Object, Model string
+					Choices       []struct{ Message struct{ Content string } }
+				}
+				if err := json.Unmarshal(raw, &c); err != nil || c.Object != "chat.completion" {
+					t.Fatalf("non-stream body %s: %v", raw, err)
+				}
+				model, content = c.Model, c.Choices[0].Message.Content
+			}
+			if model != "claude-haiku-4-5" || content != "tok0 tok1 tok2 tok3 " {
+				t.Fatalf("model %q content %q", model, content)
+			}
+			// The mock's prompt is len(messages)/4+1 tokens of what the adapter sent it.
+			prompt := int64(len(`[{"role":"user","content":[{"type":"text","text":"hi"}]}]`))/4 + 1
+			want := (prompt-read-write)*1000 + read*100 + write*1250 + chunks*5000
+			waitCounter(t, rdb, user, want)
+		})
+	}
+}
+
+// An aggregated answer holds every byte back until the stream ends, so one cut short
+// still gets a clean 502. It is charged its reservation, since Anthropic may have billed it.
+func TestAnthropicFallback_ACutAggregateIsAClean502(t *testing.T) {
+	rdb := newRedis(t, redisURL(t))
+	cut := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n")
+		http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	gw := serve(t, gateway.New(anthropicConfig(t, serve(t, status(503)).URL, serve(t, cut).URL, rdb)))
+	user := newUser(t)
+
+	const body = `{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}]}`
+	resp := post(t, t.Context(), gw, body, user)
+	if resp.StatusCode != http.StatusBadGateway || decodeError(t, resp).Error.Code != "upstream_unavailable" {
+		t.Fatalf("status %d, want a clean 502 upstream_unavailable", resp.StatusCode)
+	}
+	// Claude's worst case: the input bound at its dearest input price, the cache write.
+	waitCounter(t, rdb, user, (int64(len(body))+4+3)*1250+100*5000)
+}

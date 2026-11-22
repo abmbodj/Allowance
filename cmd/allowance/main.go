@@ -137,23 +137,38 @@ func drain(srv *http.Server, wait func(context.Context) error, serverTimeout, se
 	}
 }
 
+// endpoints are the providers main can configure, each from <PREFIX>_BASE_URL and
+// <PREFIX>_API_KEY. OpenAI's key is required. Any other provider is configured only when
+// its key is set, and a policy that prices a model on one that is not fails startup.
+var endpoints = []struct {
+	name, prefix string
+	kind         provider.Kind
+	base         string
+}{
+	{"openai", "OPENAI", provider.OpenAI, "https://api.openai.com"},
+	{"anthropic", "ANTHROPIC", provider.Anthropic, "https://api.anthropic.com"},
+}
+
 func loadConfig(getenv func(string) string) (string, gateway.Config, error) {
-	openAI := provider.Endpoint{
-		Kind:    provider.OpenAI,
-		BaseURL: cmp.Or(getenv("OPENAI_BASE_URL"), "https://api.openai.com"),
-		Key:     getenv("OPENAI_API_KEY"),
+	cfg := gateway.Config{Providers: map[string]provider.Endpoint{}}
+	for _, ep := range endpoints {
+		e := provider.Endpoint{Kind: ep.kind, BaseURL: cmp.Or(getenv(ep.prefix+"_BASE_URL"), ep.base), Key: getenv(ep.prefix + "_API_KEY")}
+		if e.Key == "" {
+			if ep.kind == provider.OpenAI {
+				return "", cfg, errors.New("OPENAI_API_KEY is required")
+			}
+			continue
+		}
+		u, err := url.Parse(e.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", cfg, fmt.Errorf("%s_BASE_URL must be an http(s) URL, got %q", ep.prefix, e.BaseURL)
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", cfg, fmt.Errorf("%s_BASE_URL must be an origin such as %s, got %q: drop the path, query and fragment because the gateway appends the API path", ep.prefix, ep.base, e.BaseURL)
+		}
+		cfg.Providers[ep.name] = e
 	}
-	cfg := gateway.Config{Providers: map[string]provider.Endpoint{"openai": openAI}}
-	u, err := url.Parse(openAI.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an http(s) URL, got %q", openAI.BaseURL)
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", cfg, fmt.Errorf("OPENAI_BASE_URL must be an origin such as https://api.openai.com, got %q: drop the path, query and fragment because the gateway appends /v1/chat/completions", openAI.BaseURL)
-	}
-	if openAI.Key == "" {
-		return "", cfg, errors.New("OPENAI_API_KEY is required")
-	}
+	var err error
 	cfg.AppKeys, err = parseAppKeys(getenv("GATEWAY_APP_KEYS"))
 	if err != nil {
 		return "", cfg, err
