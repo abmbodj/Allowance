@@ -22,9 +22,11 @@ import (
 
 // Resilience tunes the attempt loop. The zero value means the defaults.
 type Resilience struct {
-	// StreamHeaderTimeout bounds request to 2xx headers for a stream. Default 30s.
+	// StreamHeaderTimeout bounds request to 2xx headers for a stream, and for any target
+	// that streams upstream whatever the client asked. Default 30s.
 	StreamHeaderTimeout time.Duration
-	// HeaderTimeout is the same for a non-stream, which gets headers only after generation.
+	// HeaderTimeout is the same for a non-stream to an upstream that answers in the
+	// client's format, which sends headers only after generation.
 	// Default 10m, the OpenAI SDK's request timeout.
 	HeaderTimeout time.Duration
 	// IdleTimeout bounds each upstream body read after commit. Default 2m, since a
@@ -162,10 +164,6 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, p plan, maxOut i
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), requestLifetime)
 	defer cancel()
 	res := g.resilience
-	timeout := res.HeaderTimeout
-	if stream {
-		timeout = res.StreamHeaderTimeout
-	}
 	first, allOpen := time.Now(), true
 	var last struct {
 		call   provider.Call
@@ -200,6 +198,10 @@ targets:
 			t.upstreamReq = time.Now()
 			if t.firstReq.IsZero() {
 				t.firstReq = t.upstreamReq
+			}
+			timeout := res.HeaderTimeout
+			if stream || pl.call.StreamsUpstream() {
+				timeout = res.StreamHeaderTimeout
 			}
 			resp, wrote, timer, err := g.do(ctx, pl.call, r.Header.Get("Accept"), maxOut, timeout)
 			c := classify(wrote, resp, err)

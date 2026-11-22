@@ -48,3 +48,6 @@ func (c openAICall) NewDecoder() openai.Decoder {
 func (c openAICall) Header(upstream http.Header) http.Header { return upstream }
 
 func (c openAICall) ErrorBody(_ int, body []byte) []byte { return body }
+
+// StreamsUpstream is false: OpenAI answers in the format the client asked for.
+func (c openAICall) StreamsUpstream() bool { return false }
