@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	_ "net/http/pprof"
 	"net/url"
 	"os"
 	"os/signal"
@@ -77,6 +79,18 @@ func main() {
 				slog.Error("metrics listener failed", "addr", metricsAddr, "err", err)
 				os.Exit(1)
 			}
+		}()
+	}
+
+	pprof, err := loadPprofAddr(os.Getenv)
+	if err != nil {
+		slog.Error("invalid config", "err", err)
+		os.Exit(1)
+	}
+	if pprof != "" {
+		// net/http/pprof registers on DefaultServeMux, which only this listener serves.
+		go func() {
+			slog.Error("pprof listener failed", "addr", pprof, "err", http.ListenAndServe(pprof, nil))
 		}()
 	}
 
@@ -194,6 +208,20 @@ func parseAppKeys(raw string) (map[string]string, error) {
 		keys[key] = app
 	}
 	return keys, nil
+}
+
+// loadPprofAddr returns PPROF_ADDR, which is off when empty. Profiles expose internals, so
+// the listener must bind a loopback address.
+func loadPprofAddr(getenv func(string) string) (string, error) {
+	addr := getenv("PPROF_ADDR")
+	if addr == "" {
+		return "", nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if ip := net.ParseIP(host); err != nil || (host != "localhost" && (ip == nil || !ip.IsLoopback())) {
+		return "", fmt.Errorf("PPROF_ADDR must be a loopback host:port such as 127.0.0.1:6060, got %q", addr)
+	}
+	return addr, nil
 }
 
 // loadBudgetEnv returns REDIS_URL and ALLOWANCE_POLICY, which turn budgets on together.
