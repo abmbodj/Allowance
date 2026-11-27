@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"os/signal"
@@ -82,16 +82,16 @@ func main() {
 		}()
 	}
 
-	pprof, err := loadPprofAddr(os.Getenv)
+	pprofAddr, err := loadPprofAddr(os.Getenv)
 	if err != nil {
 		slog.Error("invalid config", "err", err)
 		os.Exit(1)
 	}
-	if pprof != "" {
-		// net/http/pprof registers on DefaultServeMux, which only this listener serves.
-		go func() {
-			slog.Error("pprof listener failed", "addr", pprof, "err", http.ListenAndServe(pprof, nil))
-		}()
+	if pprofAddr != "" {
+		if err := servePprof(pprofAddr); err != nil {
+			slog.Error("pprof listener failed", "addr", pprofAddr, "err", err)
+			os.Exit(1)
+		}
 	}
 
 	gw := gateway.New(cfg)
@@ -222,6 +222,25 @@ func loadPprofAddr(getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("PPROF_ADDR must be a loopback host:port such as 127.0.0.1:6060, got %q", addr)
 	}
 	return addr, nil
+}
+
+// servePprof binds addr before it returns, so a taken port fails startup instead of
+// leaving a gateway that cannot be profiled. WriteTimeout must outlast the longest
+// profile requested.
+func servePprof(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute}
+	go func() { slog.Error("pprof listener stopped", "addr", addr, "err", srv.Serve(ln)) }()
+	return nil
 }
 
 // loadBudgetEnv returns REDIS_URL and ALLOWANCE_POLICY, which turn budgets on together.
