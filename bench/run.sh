@@ -66,6 +66,10 @@ calc() {
 	shift
 	awk -v s="$*" "BEGIN { split(s, a, \" \"); print ($expr) }"
 }
+# spread prints "median (min to max)" of its arguments.
+spread() {
+	printf '%s\n' "$@" | sort -g | awk '{ a[NR] = $1 } END { printf "%.2f (%.2f to %.2f)", a[int((NR + 1) / 2)], a[1], a[NR] }'
+}
 f2() { awk -v x="$1" 'BEGIN { printf "%.2f", x }'; }
 
 # overhead_quantile <q> <phase> <seconds> is the gateway's own histogram over the window.
@@ -103,7 +107,7 @@ header() {
 
 overhead() {
 	log "overhead: $REPEATS alternating pairs at $OVERHEAD_RATE req/s for ${OVERHEAD_DURATION}s each"
-	rows=""
+	rows="" a50="" a99="" b50="" b99="" s50="" s99="" c50="" c99=""
 	i=1
 	while [ "$i" -le "$REPEATS" ]; do
 		k6 "direct-$i" chat.js "TARGET_URL=$MOCK_URL" "RATE=$OVERHEAD_RATE" "DURATION=${OVERHEAD_DURATION}s"
@@ -119,6 +123,8 @@ overhead() {
 		g50=$(stat "gateway-$i" 'http_req_duration.values.med') g99=$(stat "gateway-$i" 'http_req_duration.values["p(99)"]')
 		gerr=$(stat "gateway-$i" 'http_req_failed.values.rate') derr=$(stat "direct-$i" 'http_req_failed.values.rate')
 		gok=$(stat "gateway-$i" 'checks.values.rate')
+		a50="$a50 $(calc 'a[1]-a[2]' "$g50 $d50")" a99="$a99 $(calc 'a[1]-a[2]' "$g99 $d99")"
+		b50="$b50 $pre50" b99="$b99 $pre99" s50="$s50 $st50" s99="$s99 $st99" c50="$c50 $l50" c99="$c99 $l99"
 		rows="$rows| $i | $(f2 "$d50") / $(f2 "$d99") | $(f2 "$g50") / $(f2 "$g99") | **$(f2 "$(calc 'a[1]-a[2]' "$g50 $d50")") / $(f2 "$(calc 'a[1]-a[2]' "$g99 $d99")")** | $(f2 "$pre50") / $(f2 "$pre99") | $(f2 "$st50") / $(f2 "$st99") | $l50 / $l99 ($lrows rows) | $derr / $gerr | $gok |
 "
 		i=$((i + 1))
@@ -136,6 +142,18 @@ overhead() {
 		echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
 		printf '%s' "$rows"
 		echo
+		echo "Median of $REPEATS pairs (min to max), ms:"
+		echo
+		echo "| Method | p50 | p99 |"
+		echo "| --- | --- | --- |"
+		# shellcheck disable=SC2086
+		{
+			echo "| (a) k6 difference | $(spread $a50) | $(spread $a99) |"
+			echo "| (b) Prometheus pre | $(spread $b50) | $(spread $b99) |"
+			echo "| (b) Prometheus stream | $(spread $s50) | $(spread $s99) |"
+			echo "| Ledger pre+stream | $(spread $c50) | $(spread $c99) |"
+		}
+		echo
 	} >>"$md"
 }
 
@@ -149,40 +167,52 @@ sample_stats() {
 	} >"$1" 2>&1 || true
 }
 
+# step <name> <rate> runs one sustained step and sets row, verdict and p99.
+step() {
+	name=$1 rate=$2
+	sample_stats "$out/$name.stats.txt" $((STEP_DURATION / 2)) "$name" &
+	k6 "$name" chat.js "TARGET_URL=$GATEWAY_URL" "RATE=$rate" "DURATION=${STEP_DURATION}s" "USER_PREFIX=st-$run-$name"
+	wait
+	sleep 2
+	# The window ends 1s before the step did and skips its first 5s, so idle time stays out.
+	win=$((STEP_DURATION - 6))
+	cpu=$(prom "rate(process_cpu_seconds_total{job=\"allowance\"}[${win}s] offset 3s)")
+	rss=$(prom "max_over_time(process_resident_memory_bytes{job=\"allowance\"}[${win}s] offset 3s) / 2^20")
+	got=$(stat "$name" 'http_reqs.values.rate')
+	p50=$(stat "$name" 'http_req_duration.values.med') p99=$(stat "$name" 'http_req_duration.values["p(99)"]')
+	err=$(stat "$name" 'http_req_failed.values.rate') bad=$(calc '1-a[1]' "$(stat "$name" 'checks.values.rate')")
+	dropped=$(stat "$name" 'dropped_iterations.values.count')
+	gwstats=$(grep "^$gw " "$out/$name.stats.txt" | cut -d' ' -f2- || true)
+	k6stats=$(grep "^bench-k6" "$out/$name.stats.txt" | cut -d' ' -f2 || true)
+	verdict=stable
+	if [ "$(calc "a[1] > 0.001 || a[2] > 0.001 || a[3] > 0 || a[4] > $P99_KNEE * a[5]" "$err $bad $dropped $p99 ${best99:-$p99}")" = 1 ]; then
+		verdict=unstable
+	fi
+	row="| $rate | $(f2 "$got") | $(f2 "$p50") / $(f2 "$p99") | $(f2 "$(calc "a[1]-$MOCK_DELAY_MS" "$p99")") | $err | $dropped | $(f2 "$cpu") | $(f2 "$rss") | $gwstats | $k6stats | $verdict |"
+	log "$row"
+}
+
 sustained() {
 	log "sustained: steps of ${STEP_DURATION}s at $RATES req/s"
-	rows="" first99="" stable="" stable_row=""
+	rows="" best99="" stable="" stable_row=""
 	for rate in $RATES; do
-		name=step-$rate
-		sample_stats "$out/$name.stats.txt" $((STEP_DURATION / 2)) "$name" &
-		k6 "$name" chat.js "TARGET_URL=$GATEWAY_URL" "RATE=$rate" "DURATION=${STEP_DURATION}s" "USER_PREFIX=st-$run-$rate"
-		wait
-		sleep 2
-		win=$((STEP_DURATION - 4))
-		cpu=$(prom "rate(process_cpu_seconds_total{job=\"allowance\"}[${win}s])")
-		rss=$(prom "max_over_time(process_resident_memory_bytes{job=\"allowance\"}[${win}s]) / 2^20")
-		got=$(stat "$name" 'http_reqs.values.rate')
-		p50=$(stat "$name" 'http_req_duration.values.med') p99=$(stat "$name" 'http_req_duration.values["p(99)"]')
-		err=$(stat "$name" 'http_req_failed.values.rate') bad=$(calc '1-a[1]' "$(stat "$name" 'checks.values.rate')")
-		dropped=$(stat "$name" 'dropped_iterations.values.count')
-		gwstats=$(grep "^$gw " "$out/$name.stats.txt" | cut -d' ' -f2- || true)
-		k6stats=$(grep "^bench-k6" "$out/$name.stats.txt" | cut -d' ' -f2 || true)
-		first99=${first99:-$p99}
-		verdict=stable
-		if [ "$(calc "a[1] > 0.001 || a[2] > 0.001 || a[3] > 0 || a[4] > $P99_KNEE * a[5]" "$err $bad $dropped $p99 $first99")" = 1 ]; then
-			verdict=unstable
-		fi
-		row="| $rate | $(f2 "$got") | $(f2 "$p50") / $(f2 "$p99") | $(f2 "$(calc "a[1]-$MOCK_DELAY_MS" "$p99")") | $err | $dropped | $(f2 "$cpu") | $(f2 "$rss") | $gwstats | $k6stats | $verdict |"
-		rows="$rows$row
+		# A step that fails is run once more, so one noisy step on a shared host does not end the search.
+		for try in 1 2; do
+			name=step-$rate
+			[ "$try" = 2 ] && name=step-$rate-again
+			step "$name" "$rate"
+			rows="$rows$row
 "
-		log "$row"
-		[ "$verdict" = unstable ] && break
+			[ "$verdict" = stable ] && break
+		done
+		[ "$verdict" = stable ] || break
 		stable=$rate stable_row=$row
+		best99=$(calc 'a[2] == "" || a[1] < a[2] ? a[1] : a[2]' "$p99 ${best99:-}")
 	done
 	{
 		echo "## 2. Sustained throughput and 3. CPU and memory"
 		echo
-		echo "Constant arrival rate, ${STEP_DURATION}s per step, stopping at the first step with errors or failed checks above 0.1%, any dropped iteration (k6 could not start a request on time), or p99 above $P99_KNEE times the first step's. CPU is \`rate(process_cpu_seconds_total)\` in cores, RSS is \`process_resident_memory_bytes\`, both over the step. The docker stats columns are one sample at mid-step."
+		echo "Constant arrival rate, ${STEP_DURATION}s per step, stopping at the first step with errors or failed checks above 0.1%, any dropped iteration (k6 could not start a request on time), or p99 above $P99_KNEE times the lowest p99 of the stable steps before it. A step that fails is run once more, and the search stops only if the repeat fails too. CPU is \`rate(process_cpu_seconds_total)\` in cores, RSS is \`process_resident_memory_bytes\`, both over the step without its first 5s and last 1s. The docker stats columns are one sample at mid-step."
 		echo
 		echo "| Target req/s | Achieved req/s | p50 / p99 ms | p99 minus mock delay | Error rate | Dropped | Gateway CPU (cores) | Gateway RSS MiB | Gateway docker stats | k6 docker stats | Verdict |"
 		echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
