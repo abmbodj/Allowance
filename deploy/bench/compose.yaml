@@ -1,0 +1,76 @@
+# Benchmark stack: the gateway with budgets and the ledger on, as in production, in front
+# of mocks that answer after a fixed delay. bench/run.sh drives it. Run it under its own
+# project name so it never touches the dev stack:
+#   docker compose -p allowance-bench -f deploy/bench/compose.yaml up -d --build
+# BENCH_BIND sets where the published ports listen. Keep 127.0.0.1 unless k6 runs on
+# another machine, then bind 0.0.0.0 behind a firewall that admits only that machine.
+name: allowance-bench
+
+# 50ms to the first byte, then 8 chunks with no delay between them, so every request
+# spends a fixed 50ms upstream.
+x-mock: &mock
+  build: ../..
+  image: allowance:bench
+  entrypoint: ["/usr/local/bin/mockprovider"]
+  environment:
+    MOCK_DELAY: 50ms
+    MOCK_CHUNKS: "8"
+    MOCK_CHUNK_DELAY: 0s
+
+services:
+  gateway:
+    build: ../..
+    image: allowance:bench
+    stop_grace_period: 60s
+    environment:
+      OPENAI_BASE_URL: http://mock-openai:9090
+      OPENAI_API_KEY: sk-mock
+      ANTHROPIC_BASE_URL: http://mock-anthropic:9090
+      ANTHROPIC_API_KEY: sk-ant-mock
+      GATEWAY_APP_KEYS: bench:bench-key,edge:edge-key
+      REDIS_URL: redis://redis:6379
+      ALLOWANCE_POLICY: /etc/allowance/policy.yaml
+      DATABASE_URL: postgres://allowance:allowance@postgres:5432/allowance?sslmode=disable
+      METRICS_ADDR: :9464
+      # Reachable only from inside the container: bench/run.sh fetches profiles with docker exec.
+      PPROF_ADDR: 127.0.0.1:6060
+    volumes:
+      - ./policy.yaml:/etc/allowance/policy.yaml:ro
+    ports:
+      - ${BENCH_BIND:-127.0.0.1}:18080:8080
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+      mock-openai: {condition: service_started}
+      mock-anthropic: {condition: service_started}
+
+  # Published so the baseline run can call it directly, without the gateway.
+  mock-openai:
+    <<: *mock
+    ports:
+      - ${BENCH_BIND:-127.0.0.1}:19090:9090
+  mock-anthropic: *mock
+
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: allowance
+      POSTGRES_PASSWORD: allowance
+      POSTGRES_DB: allowance
+    volumes:
+      - ../../internal/ledger/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "allowance", "-d", "allowance"]
+      interval: 2s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - ${BENCH_BIND:-127.0.0.1}:19091:9090
