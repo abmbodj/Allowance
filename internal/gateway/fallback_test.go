@@ -667,6 +667,31 @@ from allowance.requests where end_user = any($1) order by end_user, started_at`,
 // opens, each request makes at most a dial and its quick retry, and at most one request per
 // worker is out when the count reaches the threshold. Each worker's attempt in flight at the
 // kill also counts after it. The 10s cooldown sends no probe before a run ends.
+// outage is how long a test server took to die. Its listener closes first, as a dead
+// process's would, but closing its connections and waiting out its handlers takes a while
+// under -race on a busy machine, and a client that saw its connection drop meanwhile may
+// have redialed. So the whole window is the kill, plus the time the client side needs to
+// see its pooled connections close.
+type outage struct{ from, to time.Time }
+
+const outageSettle = 50 * time.Millisecond
+
+func killServer(s *httptest.Server) outage {
+	from := time.Now()
+	s.Listener.Close()
+	s.CloseClientConnections()
+	s.Close()
+	return outage{from, time.Now()}
+}
+
+// spans reports whether r was in flight during the outage or its settle.
+func (o outage) spans(r result) bool {
+	return r.start.Before(o.to.Add(outageSettle)) && r.end.After(o.from)
+}
+
+// after reports whether r started once the outage and its settle were over.
+func (o outage) after(r result) bool { return r.start.After(o.to.Add(outageSettle)) }
+
 func killBound(failures, workers int) float64 { return float64(2*(failures+workers) + workers) }
 
 // checkKilled checks that a provider killed mid-run took at most killBound attempts after
@@ -722,27 +747,22 @@ func TestFallback_KillPrimary(t *testing.T) {
 	const workers, run, killAt = 16, 2 * time.Second, 700 * time.Millisecond
 	users, wait := load(srv.URL, "kill", workers, run, false)
 	time.Sleep(killAt)
-	killed := time.Now()
 	beforeKill := attempted(t, reg, "openai")
-	primary.CloseClientConnections()
-	primary.Close()
+	killed := killServer(primary)
 	results := wait()
 
-	// A stale pooled connection can still take a write right at the kill, so requests
-	// count as after it once the client side has seen the connections close.
-	after := killed.Add(50 * time.Millisecond)
 	var ok, afterKill, inFlight int
 	for _, r := range results {
 		if r.ok() {
 			ok++
 		}
 		switch {
-		case r.start.After(after):
+		case killed.after(r):
 			afterKill++
 			if !r.ok() {
-				t.Errorf("request started %v after the kill: status %d, err %v", r.start.Sub(killed), r.status, r.err)
+				t.Errorf("request started %v after the kill: status %d, err %v", r.start.Sub(killed.to), r.status, r.err)
 			}
-		case r.end.After(killed):
+		case killed.spans(r):
 			inFlight++
 			if !r.ok() && r.err == nil && r.status != http.StatusGatewayTimeout {
 				t.Errorf("request in flight at the kill: status %d, want ok, a broken stream or 504", r.status)

@@ -55,12 +55,13 @@ func TestFallback_KillTwoProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Each TTFB leaves requests read but not yet answered at that provider's kill. The
-	// fallbacks answer up to the tier's 100-token limit, so a reservation that left out a
-	// dearer fallback's worst case would be overrun.
+	// fallbacks answer the tier's full 100-token limit, so a reservation that left out a
+	// dearer fallback's worst case would be overrun, and they do not pause between chunks:
+	// sleeps stretch under -race, and a slow request would span both kills.
 	mocks := map[string]*reads{
 		"openai":    newReads(mockprovider.New(mockprovider.Config{TTFB: 20 * time.Millisecond, Chunks: 8, ChunkDelay: 5 * time.Millisecond})),
-		"anthropic": newReads(mockprovider.New(mockprovider.Config{TTFB: 20 * time.Millisecond, Chunks: 100, ChunkDelay: 200 * time.Microsecond, CacheRead: 2, CacheWrite: 3})),
-		"gemini":    newReads(mockprovider.New(mockprovider.Config{Chunks: 100, ChunkDelay: 200 * time.Microsecond, CacheRead: 2, Thoughts: 5})),
+		"anthropic": newReads(mockprovider.New(mockprovider.Config{TTFB: 20 * time.Millisecond, Chunks: 100, CacheRead: 2, CacheWrite: 3})),
+		"gemini":    newReads(mockprovider.New(mockprovider.Config{Chunks: 100, CacheRead: 2, Thoughts: 5})),
 	}
 	openai, anthropic := httptest.NewServer(mocks["openai"]), httptest.NewServer(mocks["anthropic"])
 	t.Cleanup(openai.Close)
@@ -83,37 +84,29 @@ func TestFallback_KillTwoProviders(t *testing.T) {
 	dialed := countDials(gw)
 	srv := serve(t, gw)
 
-	const workers, run = 16, 2600 * time.Millisecond
+	const workers, run = 16, 3 * time.Second
 	start := time.Now()
 	users, wait := load(srv.URL, "proof", workers, run, true)
-	kill := func(at time.Duration, s *httptest.Server, name string) (time.Time, float64) {
+	kill := func(at time.Duration, s *httptest.Server, name string) (outage, float64) {
 		time.Sleep(time.Until(start.Add(at)))
 		before := attempted(t, reg, name)
-		killed := time.Now()
-		s.CloseClientConnections()
-		s.Close()
-		return killed, before
+		return killServer(s), before
 	}
 	killedOpenAI, beforeOpenAI := kill(700*time.Millisecond, openai, "openai")
-	killedAnthropic, beforeAnthropic := kill(1600*time.Millisecond, anthropic, "anthropic")
+	killedAnthropic, beforeAnthropic := kill(1800*time.Millisecond, anthropic, "anthropic")
 	results := wait()
+	t.Logf("openai took %v to die, anthropic %v", killedOpenAI.to.Sub(killedOpenAI.from), killedAnthropic.to.Sub(killedAnthropic.from))
 
-	// A stale pooled connection can still take a write right at a kill, so a request counts
-	// as after it once the client side has seen the connections close. A request that spans
-	// a kill may fail as a broken stream, a 502 when the body broke before the first byte, or
-	// a 504 when the provider read it and never answered. Every other request must succeed.
-	const settle = 50 * time.Millisecond
+	// A request that spans a kill may fail as a broken stream, a 502 when the body broke
+	// before the first byte, or a 504 when the provider read it and never answered. Every
+	// other request must succeed.
 	var ok, inFlight, afterOpenAI, afterAnthropic int
 	for _, r := range results {
 		if r.ok() {
 			ok++
 		}
-		spans := false
-		for _, k := range []time.Time{killedOpenAI, killedAnthropic} {
-			spans = spans || (r.start.Before(k.Add(settle)) && r.end.After(k))
-		}
 		switch {
-		case spans:
+		case killedOpenAI.spans(r) || killedAnthropic.spans(r):
 			inFlight++
 			if !r.ok() && r.err == nil && r.status != http.StatusBadGateway && r.status != http.StatusGatewayTimeout {
 				t.Errorf("request in flight at a kill: status %d, want ok, a broken stream, 502 or 504", r.status)
@@ -122,9 +115,9 @@ func TestFallback_KillTwoProviders(t *testing.T) {
 		case !r.ok():
 			t.Errorf("request started %v into the run spans no kill: status %d, err %v", r.start.Sub(start), r.status, r.err)
 		}
-		if r.start.After(killedAnthropic.Add(settle)) {
+		if killedAnthropic.after(r) {
 			afterAnthropic++
-		} else if r.start.After(killedOpenAI.Add(settle)) {
+		} else if killedOpenAI.after(r) {
 			afterOpenAI++
 		}
 	}
