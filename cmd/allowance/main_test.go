@@ -213,3 +213,53 @@ func TestDrainStillWaitsWhenShutdownTimesOut(t *testing.T) {
 		t.Fatalf("wait ran = %t, handler finished before it = %t, want wait to run with the handler still open", waited.Load(), sawDone)
 	}
 }
+
+func TestLoadPprofAddr(t *testing.T) {
+	for _, tc := range []struct {
+		addr, want string
+		ok         bool
+	}{
+		{"", "", true},
+		{"127.0.0.1:6060", "127.0.0.1:6060", true},
+		{"localhost:6060", "localhost:6060", true},
+		{"[::1]:6060", "[::1]:6060", true},
+		{":6060", "", false},
+		{"0.0.0.0:6060", "", false},
+		{"10.0.0.5:6060", "", false},
+		{"127.0.0.1", "", false},
+	} {
+		got, err := loadPprofAddr(func(string) string { return tc.addr })
+		if (err == nil) != tc.ok || got != tc.want {
+			t.Errorf("PPROF_ADDR=%q: got %q, err %v; want %q, accepted = %v", tc.addr, got, err, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestServePprof(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	if err := servePprof(taken.Addr().String()); err == nil {
+		t.Fatalf("servePprof on taken %s: got nil, want the bind error", taken.Addr())
+	}
+
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	if err := servePprof(addr); err != nil {
+		t.Fatalf("servePprof on free %s: %v", addr, err)
+	}
+	res, err := http.Get("http://" + addr + "/debug/pprof/cmdline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/cmdline: status %d, want 200", res.StatusCode)
+	}
+}
