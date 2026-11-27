@@ -103,7 +103,10 @@ func New(cfg Config) *Gateway {
 	for name, e := range cfg.Providers {
 		g.adapters[name] = provider.New(e)
 		bc := cfg.Resilience.Breaker
-		bc.OnChange = func(s breaker.State) { g.metrics.breaker(name, s) }
+		bc.OnChange = func(s breaker.State) {
+			slog.Warn("breaker changed", "provider", name, "state", s.String())
+			g.metrics.breaker(name, s)
+		}
 		g.breakers[name] = breaker.New(bc)
 		g.metrics.breakerState.WithLabelValues(name).Set(float64(breaker.Closed))
 	}

@@ -2,7 +2,8 @@
 # Runs the load-test scenarios against the stack in deploy/bench and writes
 # bench/results/<label>/results.md plus every raw k6 summary next to it.
 #
-#   bench/run.sh <label> [scenario...]     scenarios: overhead sustained (default: all)
+#   bench/run.sh <label> [scenario...]     scenarios: overhead sustained edge fallback
+#                                          (default: all four)
 #
 # k6 runs in Docker on this machine. Every docker command for the gateway host runs
 # against $GATEWAY_DOCKER_HOST, so the same script drives a local stack (unset) or a
@@ -12,7 +13,7 @@ set -eu
 
 label=${1:?usage: bench/run.sh <label> [scenario...]}
 shift
-scenarios=${*:-overhead sustained}
+scenarios=${*:-overhead sustained edge fallback}
 
 GATEWAY_URL=${GATEWAY_URL:-http://127.0.0.1:18080}
 MOCK_URL=${MOCK_URL:-http://127.0.0.1:19090}
@@ -29,6 +30,9 @@ IDLE_DURATION=${IDLE_DURATION:-20}
 ADDED_P99_MAX_MS=${ADDED_P99_MAX_MS:-20}
 P99_KNEE=${P99_KNEE:-1.5}
 P99_KNEE_FLOOR_MS=${P99_KNEE_FLOOR_MS:-10}
+EDGE_VUS=${EDGE_VUS:-100}
+EDGE_DURATION=${EDGE_DURATION:-10}
+FALLBACK_RATE=${FALLBACK_RATE:-100}
 
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/results/$label
@@ -314,8 +318,113 @@ profile() {
 	} >>"$md"
 }
 
+# ts converts an RFC 3339 time with nanoseconds, as Docker prints it, to fractional seconds.
+ts() {
+	echo "$1" | jq -Rr 'capture("^(?<s>[^.Z]+)(\\.(?<f>[0-9]+))?Z") | (.s + "Z" | fromdate) + ("0." + (.f // "0") | tonumber)'
+}
+ms_since() { calc '(a[2] - a[1]) * 1000' "$(ts "$1") $(ts "$2")" | awk '{ printf "%.0f", $1 }'; }
+# iso converts Unix nanoseconds to RFC 3339 with all nine digits, as `docker logs -t` prints them.
+iso() { jq -nr "$(($1 / 1000000000)) | todate" | sed "s/Z\$/.$(printf %09d $(($1 % 1000000000)))Z/"; }
+
+# edge_cap reads the edge tier's daily_cap, in nano-dollars, from the policy the gateway loaded.
+edge_cap() {
+	host exec "$gw" cat /etc/allowance/policy.yaml |
+		awk '/^  edge:/ { e = 1 } e && /daily_cap:/ { gsub(/[^0-9.]/, "", $2); printf "%.0f", $2 * 1e9; exit }'
+}
+
+edge() {
+	user=edge-$run
+	cap=$(edge_cap)
+	[ -n "$cap" ] || die "edge: no daily_cap for the edge tier in the gateway's policy"
+	log "edge: $EDGE_VUS VUs for ${EDGE_DURATION}s as one user at a cap of $cap nano-dollars"
+	k6 edge edge.js "TARGET_URL=$GATEWAY_URL" "EDGE_USER=$user" "VUS=$EDGE_VUS" "DURATION=${EDGE_DURATION}s"
+	# k6 leaves a counter out of the summary until it is first added to.
+	admitted=$(stat edge 'edge_admitted.values.count' 0)
+	refused=$(stat edge 'edge_refused_day_cap.values.count' 0)
+	other=$(stat edge 'edge_other.values.count' 0)
+	q="from allowance.requests where app = 'edge' and end_user = '$user'"
+	for _ in $(seq 20); do
+		[ "$(sql "select count(*) $q")" -ge "$admitted" ] && break
+		sleep 1
+	done
+	set -- $(sql "select count(*), coalesce(sum(charged_nanos), 0), coalesce(sum(cost_nanos), 0), coalesce(max(reserved_nanos), 0),
+		count(*) filter (where settle <> 'settled' or charged_nanos is distinct from cost_nanos) $q")
+	rows=$1 ledger=$2 cost=$3 maxres=$4 unsettled=$5
+	redis=$PROJECT-redis-1
+	counter=$(host exec "$redis" redis-cli GET "alw:{edge:$user}:d:$(host exec "$redis" date -u +%F)")
+	overspend=$(calc 'a[1] > a[2] ? a[1] - a[2] : 0' "$(calc 'a[1] > a[2] ? a[1] : a[2]' "$counter $ledger") $cap")
+	headroom=$((cap - ledger))
+	verdict=PASS
+	for c in "$overspend -eq 0" "$cost -le $cap" "$counter -eq $ledger" "$rows -eq $admitted" "$other -eq 0" "$unsettled -eq 0" \
+		"$admitted -gt 0" "$refused -gt 0" "$headroom -lt $maxres"; do
+		# shellcheck disable=SC2086
+		[ $c ] || { verdict="FAIL ($c)"; failed=1; }
+	done
+	{
+		echo "## 4. Budget overspend at the edge"
+		echo
+		echo "$EDGE_VUS concurrent VUs for ${EDGE_DURATION}s, each sending a request every 100ms, all as end user \`$user\` of app \`edge\`, whose daily cap in the policy the gateway loaded is $cap nano-dollars. Admission reserves each request's worst case and settle refunds the unused part, so every settle reopens room that all $EDGE_VUS VUs race for. Amounts in nano-dollars."
+		echo
+		echo "| Requests | Served | Refused at day cap | Other responses | Ledger rows (unsettled or charge not cost) | Redis day counter | Ledger charged | Ledger provider cost | Cap | **Overspend** | Headroom left | Largest reservation | Verdict |"
+		echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+		echo "| $((admitted + refused + other)) | $admitted | $refused | $other | $rows ($unsettled) | $counter | $ledger | $cost | $cap | **$overspend** | $headroom | $maxres | $verdict |"
+		echo
+		echo "PASS needs 0 overspend, the ledger's provider cost (usage times the policy's prices) within the cap, the Redis counter equal to the ledger's charged sum, one settled ledger row per served request charged exactly its cost, only 200s and day-cap 429s, and headroom smaller than one reservation, which shows the run reached the edge."
+		echo
+	} >>"$md"
+	log "edge: $verdict, overspend $overspend"
+}
+
+# fallback kills the primary mock 10s into a 60s run and starts it again at 30s. All times
+# come from the gateway host's Docker daemon: its kill and start events for the mock, and
+# the timestamps it gave the gateway's log lines.
+fallback() {
+	mock=$PROJECT-mock-openai-1
+	log "fallback: $FALLBACK_RATE req/s for 60s, $mock killed at 10s and started at 30s"
+	trap 'host start "$mock" >/dev/null 2>&1 || true' EXIT
+	from=$(host info --format '{{.SystemTime}}')
+	k6 fallback chat.js "TARGET_URL=$GATEWAY_URL" "RATE=$FALLBACK_RATE" "DURATION=60s" "USER_PREFIX=fb-$run" &
+	sleep 10
+	host kill "$mock" >/dev/null
+	sleep 20
+	host start "$mock" >/dev/null
+	wait
+	event() {
+		host events --since "$from" --until "$(host info --format '{{.SystemTime}}')" --filter "container=$mock" \
+			--filter "event=$1" --format '{{.TimeNano}}' | head -n 1
+	}
+	killns=$(event kill) startns=$(event start)
+	[ -n "$killns" ] && [ -n "$startns" ] || die "fallback: no kill or start event for $mock"
+	killed=$(iso "$killns") started=$(iso "$startns")
+	host logs -t --since "$(jq -nr "$((killns / 1000000000 - 5)) | todate")" "$gw" >"$out/fallback-gateway.log" 2>&1
+	first_line() { awk -v t="$1" -v re="$2" '$1 >= t && $0 ~ re { print $1; exit }' "$out/fallback-gateway.log"; }
+	failure=$(first_line "$killed" 'WARN chat completion.*provider=openai')
+	opened=$(first_line "$killed" 'breaker changed provider=openai state=open')
+	served=$(first_line "$killed" 'chat completion.*status=200.*provider=anthropic')
+	closed=$(first_line "$started" 'breaker changed provider=openai state=closed')
+	back=$(first_line "$started" 'chat completion.*status=200.*provider=openai')
+	since() { [ -n "$2" ] && echo "$(ms_since "$1" "$2") ms" || echo "not seen"; }
+	reqs=$(stat fallback 'http_reqs.values.count')
+	failedreqs=$(calc 'int(a[1] * a[2] + 0.5)' "$(stat fallback 'http_req_failed.values.rate') $reqs")
+	failedlog=$(grep -c 'WARN chat completion' "$out/fallback-gateway.log" || true)
+	{
+		echo "## 5. Fallback recovery"
+		echo
+		echo "$FALLBACK_RATE req/s for 60s. \`mock-openai\` is killed (SIGKILL) at 10s and started at 30s; the route falls back to \`mock-anthropic\`. The breaker opens after 5 consecutive failures and probes after a 10s cooldown that doubles per failed probe."
+		echo
+		echo "| Kill to first failed request | Kill to breaker open | Kill to first fallback response | Restart to breaker closed | Restart to first primary success | Requests | Failed (k6) | Failed (gateway log) |"
+		echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+		echo "| $(since "$killed" "$failure") | $(since "$killed" "$opened") | $(since "$killed" "$served") | $(since "$started" "$closed") | $(since "$started" "$back") | $reqs | $failedreqs | $failedlog |"
+		echo
+		echo "Kill and restart are the Docker daemon's \`kill\` and \`start\` events for the mock ($killed and $started). Every other time is the daemon's timestamp on a gateway log line, which is written when a response completes, so the fallback column includes the fallback's own answer time. Restart to closed follows the cooldown schedule, not the restart. Requests in flight on the primary when it dies fail with a 504: the gateway does not resend a request the provider may have received. The gateway log from 5s before the kill on is in \`fallback-gateway.log\`."
+		echo
+	} >>"$md"
+}
+
+failed=0
 header
 for s in $scenarios; do
 	"$s"
 done
 log "wrote $md"
+exit "$failed"
