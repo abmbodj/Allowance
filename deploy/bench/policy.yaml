@@ -1,6 +1,6 @@
 # Benchmark policy. App bench has caps and a rate no load test reaches, so throughput runs
 # are never refused but still reserve and settle every request. App edge has a daily cap
-# of about a dozen requests, for the budget-edge scenario. gpt-5.4-mini falls back to
+# of about twenty requests, for the budget-edge scenario. gpt-5.4-mini falls back to
 # Anthropic.
 models:
   gpt-5.4-mini:
