@@ -1,0 +1,34 @@
+File: allowance
+Build ID: 2f16a1bedf7a2613dbbb4417c286120a6d9d4ca4
+Type: cpu
+Time: 2026-11-27 17:36:39 EST
+Duration: 20s, Total samples = 3.50s (17.50%)
+Showing nodes accounting for 2.27s, 64.86% of 3.50s total
+Dropped 226 nodes (cum <= 0.02s)
+Showing top 25 nodes out of 364
+      flat  flat%   sum%        cum   cum%
+     1.12s 32.00% 32.00%      1.12s 32.00%  internal/runtime/syscall/linux.Syscall6
+     0.34s  9.71% 41.71%      0.34s  9.71%  runtime.futex
+     0.17s  4.86% 46.57%      0.17s  4.86%  runtime.memclrNoHeapPointers
+     0.06s  1.71% 48.29%      0.06s  1.71%  runtime.memmove
+     0.06s  1.71% 50.00%      0.06s  1.71%  runtime.nanotime
+     0.05s  1.43% 51.43%      0.07s  2.00%  runtime.tryDeferToSpanScan
+     0.04s  1.14% 52.57%      0.04s  1.14%  internal/runtime/maps.(*Map).getWithoutKeySmallFastStr
+     0.04s  1.14% 53.71%      0.04s  1.14%  runtime.step
+     0.03s  0.86% 54.57%      0.03s  0.86%  internal/poll.(*fdMutex).rwlock
+     0.03s  0.86% 55.43%      0.03s  0.86%  runtime.madvise
+     0.03s  0.86% 56.29%      0.35s 10.00%  runtime.mallocgc
+     0.03s  0.86% 57.14%      0.04s  1.14%  runtime.mallocgcSmallScanNoHeaderSC2
+     0.03s  0.86% 58.00%      0.06s  1.71%  runtime.scanObject
+     0.02s  0.57% 58.57%      0.07s  2.00%  bufio.(*Reader).ReadSlice
+     0.02s  0.57% 59.14%      0.02s  0.57%  encoding/json/internal/jsonwire.ConsumeSimpleString (inline)
+     0.02s  0.57% 59.71%      0.03s  0.86%  encoding/json/jsontext.(*decoderState).ReadToken
+     0.02s  0.57% 60.29%      0.03s  0.86%  encoding/json/jsontext.(*decoderState).consumeObject
+     0.02s  0.57% 60.86%      0.06s  1.71%  encoding/json/jsontext.(*decoderState).consumeValue
+     0.02s  0.57% 61.43%      0.03s  0.86%  github.com/prometheus/client_golang/prometheus.(*MetricVec).hashLabelValues
+     0.02s  0.57% 62.00%      0.02s  0.57%  internal/runtime/maps.(*Iter).Next
+     0.02s  0.57% 62.57%      0.02s  0.57%  log/slog.AnyValue
+     0.02s  0.57% 63.14%      0.02s  0.57%  regexp/syntax.(*Inst).MatchRunePos
+     0.02s  0.57% 63.71%      0.02s  0.57%  runtime.acquirem (inline)
+     0.02s  0.57% 64.29%      0.02s  0.57%  runtime.heapArenaOf (inline)
+     0.02s  0.57% 64.86%      0.02s  0.57%  runtime.lock2

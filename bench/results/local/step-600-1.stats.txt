@@ -1,0 +1,5 @@
+allowance-bench-gateway-1 cpu=19.54% mem=32.57MiB / 1.913GiB
+allowance-bench-mock-openai-1 cpu=10.09% mem=9.047MiB / 1.913GiB
+allowance-bench-redis-1 cpu=4.97% mem=21.18MiB / 1.913GiB
+allowance-bench-postgres-1 cpu=4.30% mem=50.72MiB / 1.913GiB
+bench-k6-step-600-1 cpu=13.39% mem=55.11MiB / 1.913GiB
