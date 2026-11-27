@@ -234,3 +234,32 @@ func TestLoadPprofAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestServePprof(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	if err := servePprof(taken.Addr().String()); err == nil {
+		t.Fatalf("servePprof on taken %s: got nil, want the bind error", taken.Addr())
+	}
+
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	if err := servePprof(addr); err != nil {
+		t.Fatalf("servePprof on free %s: %v", addr, err)
+	}
+	res, err := http.Get("http://" + addr + "/debug/pprof/cmdline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/cmdline: status %d, want 200", res.StatusCode)
+	}
+}
