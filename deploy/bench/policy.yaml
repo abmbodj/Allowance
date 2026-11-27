@@ -1,0 +1,44 @@
+# Benchmark policy. App bench has caps and a rate no load test reaches, so throughput runs
+# are never refused but still reserve and settle every request. App edge has a daily cap
+# of about twenty requests, for the budget-edge scenario. gpt-5.4-mini falls back to
+# Anthropic.
+models:
+  gpt-5.4-mini:
+    input: "0.75"
+    cached_input: "0.075"
+    output: "4.50"
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+  claude-haiku-4-5:
+    provider: anthropic
+    input: "1"
+    cached_input: "0.10"
+    cache_write_input: "1.25"
+    output: "5"
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+
+routes:
+  gpt-5.4-mini: [gpt-5.4-mini, claude-haiku-4-5]
+
+apps:
+  bench:
+    default_tier: bench
+    tiers:
+      bench:
+        rate: {requests: 1000000, per: 1s, burst: 100000}
+        daily_cap: "1000000"
+        monthly_cap: "1000000"
+        completion_tokens: {default: 16, max: 16}
+        models: [gpt-5.4-mini]
+  edge:
+    default_tier: edge
+    tiers:
+      edge:
+        rate: {requests: 1000000, per: 1s, burst: 100000}
+        daily_cap: "0.001"
+        monthly_cap: "1"
+        completion_tokens: {default: 16, max: 16}
+        models: [gpt-5.4-mini]
