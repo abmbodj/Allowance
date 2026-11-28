@@ -37,6 +37,12 @@ resource "aws_ssm_parameter" "domain" {
   value = local.domain
 }
 
+resource "aws_ssm_parameter" "acme_email" {
+  name  = "${local.param_path}/ACME_EMAIL"
+  type  = "String"
+  value = coalesce(var.acme_email, var.budget_email)
+}
+
 data "aws_vpc" "default" {
   default = true
 }
@@ -101,7 +107,15 @@ resource "aws_instance" "gateway" {
     region          = var.region
     compose_version = "v5.1.4"
     compose_sha256  = "d4fb48b72857810314d3ee77123c89954101844efa4788031221f4c370495946"
+    data_volume     = replace(aws_ebs_volume.data.id, "-", "")
   })
+
+  # Standard mode throttles to the 20% baseline when credits run out instead of billing
+  # surplus credits.
+  credit_specification {
+    cpu_credits = "standard"
+  }
+  disable_api_termination = true
 
   # Hop limit 1 keeps containers, one network hop further, off the instance role's credentials.
   metadata_options {
@@ -117,10 +131,59 @@ resource "aws_instance" "gateway" {
 
   tags = { Name = "allowance-gateway" }
 
-  # Replacing the instance would erase Redis, and with it this month's budget counters.
-  # A new AMI or bootstrap script applies only to an instance you replace on purpose.
+  # Redis lives on the data volume, but a replacement still means downtime and a fresh
+  # bootstrap. A new AMI, bootstrap script or default subnet applies only to an instance
+  # replaced on purpose, after removing prevent_destroy and disable_api_termination.
   lifecycle {
-    ignore_changes = [ami, user_data]
+    prevent_destroy = true
+    ignore_changes  = [ami, user_data, subnet_id]
+  }
+}
+
+# Redis's budget counters and Caddy's certificates, kept apart from the instance so they
+# survive its replacement. DLM snapshots it daily.
+resource "aws_ebs_volume" "data" {
+  availability_zone = data.aws_subnet.gateway.availability_zone
+  type              = "gp3"
+  size              = 4
+  encrypted         = true
+  tags              = { Name = "allowance-data", Snapshot = "allowance-data" }
+
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = [availability_zone]
+  }
+}
+
+resource "aws_volume_attachment" "data" {
+  device_name = "/dev/sdf"
+  volume_id   = aws_ebs_volume.data.id
+  instance_id = aws_instance.gateway.id
+}
+
+resource "aws_dlm_lifecycle_policy" "data" {
+  description        = "allowance data volume daily keep 7"
+  execution_role_arn = aws_iam_role.dlm.arn
+  state              = "ENABLED"
+
+  policy_details {
+    resource_types = ["VOLUME"]
+    target_tags    = { Snapshot = "allowance-data" }
+
+    schedule {
+      name      = "daily"
+      copy_tags = true
+
+      create_rule {
+        interval      = 24
+        interval_unit = "HOURS"
+        times         = ["03:00"]
+      }
+
+      retain_rule {
+        count = 7
+      }
+    }
   }
 }
 
@@ -141,8 +204,13 @@ resource "aws_budgets_budget" "monthly" {
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
 
+  # Credits would hide the spend until they run out.
+  cost_types {
+    include_credit = false
+  }
+
   dynamic "notification" {
-    for_each = { "ACTUAL-50" = 50, "ACTUAL-80" = 80, "ACTUAL-100" = 100, "FORECASTED-100" = 100 }
+    for_each = { "ACTUAL-80" = 80, "ACTUAL-100" = 100, "FORECASTED-100" = 100 }
     content {
       comparison_operator        = "GREATER_THAN"
       threshold                  = notification.value
