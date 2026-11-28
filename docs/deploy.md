@@ -114,3 +114,67 @@ The instance has no SSH key and no port 22. Open a shell with `aws ssm start-ses
 With `domain` unset, the gateway's name is `<elastic-ip>.sslip.io`, such as `203.0.113.7.sslip.io`. sslip.io is a public DNS service that resolves that name to the IP in it, so it needs no DNS setup. Terraform writes the name to the SSM parameter `/allowance/prod/DOMAIN`, where the instance and the deploy workflow read it. Nothing needs editing by hand.
 
 Caddy asks Let's Encrypt for a certificate when it first starts with that name, so the first HTTPS request after the first deploy can wait several seconds or fail once. Let's Encrypt rate-limits certificates per registered domain. If issuance keeps failing, as `docker compose logs caddy` shows, or when you have a real domain, set `domain` in `terraform.tfvars`, point its DNS A record at the Elastic IP, run `terraform apply`, then deploy again or run `systemctl restart allowance` on the instance.
+
+## The deploy pipeline
+
+`.github/workflows/deploy.yml` deploys the commit you run it on. It starts only by hand (`workflow_dispatch`), and its job runs in the `production` environment.
+
+1. It assumes the deploy role through GitHub's OIDC provider. No AWS keys are stored in GitHub. The role trusts only jobs of this repository in the `production` environment.
+2. It builds `linux/arm64` with buildx and pushes it to ECR tagged with the commit SHA. A rerun for the same commit finds that tag and deploys the image already there, since tags are immutable.
+3. It sends `deploy/prod/` and the image digest to the instance with `ssm send-command` (`AWS-RunShellScript`). The command unpacks the files into `/opt/allowance`, installs and enables `allowance.service`, and runs `deploy.sh <repo>@sha256:<digest>`.
+4. It waits for the command and prints its output, then fails unless it succeeded.
+5. It checks `https://<domain>/healthz`, with the domain read from `/allowance/prod/DOMAIN`.
+
+### Set up GitHub once
+
+1. In the repository's Settings > Environments, create `production`.
+2. Add yourself under Required reviewers. Every run then waits for your approval before it can assume the deploy role. That approval is the production gate.
+3. Under Deployment branches and tags, allow `main` only.
+4. Add these environment variables from `terraform output`:
+
+| Variable | Value |
+| --- | --- |
+| `AWS_REGION` | The `region` you applied with, `us-east-1` by default. |
+| `AWS_DEPLOY_ROLE_ARN` | `deploy_role_arn` |
+| `INSTANCE_ID` | `instance_id` |
+
+### Deploy
+
+Apply any new migration to Supabase first. Then run the workflow from Actions > deploy > Run workflow, or with `gh workflow run deploy.yml --ref main`, and approve it when GitHub asks. The gateway is down for its drain and restart, up to about 70 seconds, because the instance runs one gateway container.
+
+### Roll back
+
+`deploy.sh` rolls back by itself. When the new gateway fails its healthcheck, it starts the previous image again and the run fails. The run's log shows the gateway's last log lines.
+
+To go back to an earlier release by hand, find its digest from your machine (each tag is a commit SHA, and ECR keeps the last 10 images):
+
+```sh
+aws ecr describe-images --repository-name allowance --output text \
+  --query 'reverse(sort_by(imageDetails,&imagePushedAt))[].[imageTags[0],imageDigest]'
+```
+
+Then deploy it from a Session Manager shell:
+
+```sh
+sudo /opt/allowance/deploy.sh <ecr_repository_url>@sha256:<digest>
+```
+
+`/opt/allowance/.env.prev` names the image the last deploy replaced. A manual deploy keeps the config files of the last workflow run.
+
+### Benchmark on the instance
+
+The numbers of record in the README come from this instance, with k6 on a separate machine in the same region. The bench ports are closed unless you open them.
+
+1. Set `bench_cidr` to the k6 machine's address, such as `203.0.113.7/32`, and run `terraform apply`. That admits ports 18080, 19090 and 19091 from that address only.
+2. Copy `deploy/bench/` and `internal/ledger/migrations/` to the instance, keeping their paths, and tag the deployed image as the bench image: `docker tag <ecr_repository_url>@sha256:<digest> allowance:bench`.
+3. On the instance, start the stack without a build: `BENCH_BIND=0.0.0.0 docker compose -p allowance-bench -f deploy/bench/compose.yaml up -d --no-build`. It runs beside production, so stop production first (`systemctl stop allowance`) when the numbers must not share the CPU.
+4. `bench/run.sh` sends its `docker` commands to `GATEWAY_DOCKER_HOST`. There is no SSH, so forward the Docker socket over Session Manager instead. On the instance, `socat TCP-LISTEN:2375,bind=127.0.0.1,fork UNIX-CONNECT:/var/run/docker.sock` (install it with `dnf install -y socat`). On the k6 machine:
+
+```sh
+aws ssm start-session --target <instance-id> --document-name AWS-StartPortForwardingSession \
+  --parameters portNumber=2375,localPortNumber=2375 &
+GATEWAY_URL=http://<elastic-ip>:18080 MOCK_URL=http://<elastic-ip>:19090 PROM_URL=http://<elastic-ip>:19091 \
+GATEWAY_DOCKER_HOST=tcp://127.0.0.1:2375 bench/run.sh ec2-t4g.small
+```
+
+5. Afterwards stop socat, remove the bench stack (`docker compose -p allowance-bench -f deploy/bench/compose.yaml down -v`), start production again if you stopped it, and set `bench_cidr = ""` and apply to close the ports.
