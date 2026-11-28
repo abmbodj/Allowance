@@ -150,20 +150,34 @@ Let's Encrypt also issues certificates for a bare IP address, but only 6-day one
 
 ## The deploy pipeline
 
-`.github/workflows/deploy.yml` deploys the commit you run it on. It starts only by hand (`workflow_dispatch`), and its job runs in the `production` environment.
+`.github/workflows/deploy.yml` deploys the commit you run it on. It starts only by hand (`workflow_dispatch`), and its job runs only on `main`.
 
-1. It assumes the deploy role through GitHub's OIDC provider. No AWS keys are stored in GitHub. The role trusts only jobs of this repository in the `production` environment.
+1. It prints the OIDC token's `sub`, `workflow`, `actor_id` and `ref` claims, then assumes the deploy role through GitHub's OIDC provider. No AWS keys are stored in GitHub.
 2. It builds `linux/arm64` with buildx and pushes it to ECR tagged with the commit SHA. A rerun for the same commit finds that tag and deploys the image already there, since tags are immutable.
-3. It sends `deploy/prod/` and the image digest to the instance with `ssm send-command` (`AWS-RunShellScript`). The command unpacks the files into `/opt/allowance`, installs and enables `allowance.service`, and runs `deploy.sh <repo>@sha256:<digest>`.
-4. It waits for the command and prints its output, then fails unless it succeeded.
-5. It checks `https://<domain>/healthz`, with the domain read from `/allowance/prod/DOMAIN`.
+3. It sends `deploy/prod/` and the image digest to the instance with `ssm send-command` (`AWS-RunShellScript`), failing first if the bundle is over 48 KB as base64. The command waits up to 10 minutes for first-boot bootstrap, unpacks the bundle into a new directory, and runs `deploy.sh <repo>@sha256:<digest>` from there. After a successful deploy it installs and enables `allowance.service`, and starts it if it isn't active, so `ExecStop` drains the gateway at the next shutdown.
+4. It waits up to 31 minutes for the command and prints its output, then fails unless it succeeded. An error from the status call, such as `AccessDenied`, fails at once. If the job fails or is cancelled while the command runs, it cancels the command.
+5. It checks `https://<domain>/readyz` through Caddy, with the domain read from `/allowance/prod/DOMAIN`.
+
+The deploy role can read the output of every Run Command in the account, and the run's log shows the gateway's last log lines on failure. Neither may ever contain a secret, so the gateway never logs config values.
+
+### Who can deploy
+
+The repository is private and owned by a user account. GitHub offers required reviewers for private repositories only on Enterprise, which a user account cannot have, and deployment branch rules and environment variables only on Pro or Team, so the workflow uses no environment. The gate is in AWS instead. The deploy role's trust policy requires all of these claims:
+
+| Claim | Value |
+| --- | --- |
+| `aud` | `sts.amazonaws.com` |
+| `sub` | `repo:abmbodj@93449335/allowance@1461678353:ref:refs/heads/main` |
+| `workflow` | `deploy` |
+| `actor_id` | `93449335`, the repository owner |
+
+This repository was created after 15 July 2026, so GitHub puts the owner and repository IDs in `sub`. A job with no environment has its ref there. So only the `deploy` workflow on `main`, started by the owner, gets credentials. A run from another branch, or one a collaborator starts, is refused. Starting a workflow needs write access, and changing `main` needs a push to it. Protect `main` if the plan allows it.
+
+No OIDC subject customization is needed. Check the prefix once with `gh api repos/abmbodj/allowance/actions/oidc/customization/sub`, which should print `"use_default":true` and `"sub_claim_prefix":"repo:abmbodj@93449335/allowance@1461678353"`. If someone later customizes the subject, update `github_oidc_sub_prefix` and the trust policy to match.
 
 ### Set up GitHub once
 
-1. In the repository's Settings > Environments, create `production`.
-2. Add yourself under Required reviewers. Every run then waits for your approval before it can assume the deploy role. That approval is the production gate.
-3. Under Deployment branches and tags, allow `main` only.
-4. Add these environment variables from `terraform output`:
+Add these repository variables (Settings > Secrets and variables > Actions > Variables) from `terraform output`:
 
 | Variable | Value |
 | --- | --- |
@@ -173,11 +187,13 @@ Let's Encrypt also issues certificates for a bare IP address, but only 6-day one
 
 ### Deploy
 
-Apply any new migration to Supabase first. Then run the workflow from Actions > deploy > Run workflow, or with `gh workflow run deploy.yml --ref main`, and approve it when GitHub asks. The gateway is down for its drain and restart, up to about 70 seconds, because the instance runs one gateway container.
+Apply any new migration to Supabase first. Then run the workflow from Actions > deploy > Run workflow on `main`, or with `gh workflow run deploy.yml --ref main`. The gateway is down for its drain and restart, up to about 70 seconds, because the instance runs one gateway container.
+
+If `configure-aws-credentials` reports that it is not authorized to assume the role, compare the claims the first step printed with the table above.
 
 ### Roll back
 
-`deploy.sh` rolls back by itself. When the new gateway fails its healthcheck, it starts the previous image again and the run fails. The run's log shows the gateway's last log lines.
+`deploy.sh` rolls back by itself. When the new gateway does not become ready, it starts the image in `.env.good` again and the run fails. The run's log shows the gateway's last log lines.
 
 To go back to an earlier release by hand, find its digest from your machine (each tag is a commit SHA, and ECR keeps the last 10 images):
 
@@ -192,7 +208,7 @@ Then deploy it from a Session Manager shell:
 sudo /opt/allowance/deploy.sh <ecr_repository_url>@sha256:<digest>
 ```
 
-`/opt/allowance/.env.prev` names the image the last deploy replaced. A manual deploy keeps the config files of the last workflow run.
+`/opt/allowance/.env.good` names the last image that passed. A manual deploy keeps the config files of the last workflow run.
 
 ### Benchmark on the instance
 

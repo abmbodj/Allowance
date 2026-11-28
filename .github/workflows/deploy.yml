@@ -13,17 +13,26 @@ concurrency:
 
 jobs:
   deploy:
+    # The deploy role trusts only this workflow on main, dispatched by the repository owner
+    # (iam.tf). This stops a run from another branch before it asks for a token.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # The production environment's required reviewer is the approval gate. The deploy
-    # role trusts only jobs in this environment.
-    environment: production
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       INSTANCE_ID: ${{ vars.INSTANCE_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # If the role refuses the token, compare these claims with its trust policy in iam.tf.
+      - name: Show the OIDC claims the deploy role checks
+        run: |
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          claims=$(echo "$token" | cut -d. -f2 | tr '_-' '/+')
+          while [ $((${#claims} % 4)) -ne 0 ]; do claims="$claims="; done
+          echo "$claims" | base64 -d | jq '{sub, workflow, actor_id, ref}'
 
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -52,38 +61,69 @@ jobs:
           push: true
           tags: ${{ steps.ecr.outputs.registry }}/allowance:${{ github.sha }}
 
-      - name: Run deploy.sh on the instance
+      # The SSM command waits for first-boot bootstrap, unpacks the bundle into a fresh
+      # directory and runs deploy.sh from there, which checks it before installing it.
+      - id: send
+        name: Send the deploy to the instance
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/allowance@${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
         run: |
           bundle=$(tar -C deploy/prod -cz . | base64 -w0)
+          if [ ${#bundle} -gt 49152 ]; then
+            echo "::error::deploy/prod is ${#bundle} bytes as base64, over the 48 KB allowed inside the SSM command"
+            exit 1
+          fi
           params=$(jq -n --arg bundle "$bundle" --arg image "$IMAGE" '{
-            executionTimeout: ["900"],
+            executionTimeout: ["1800"],
             commands: [
               "set -eu",
-              "mkdir -p /opt/allowance",
-              "echo \($bundle) | base64 -d | tar -xz --no-same-owner -C /opt/allowance",
+              "n=0; until [ -f /var/local/allowance-bootstrapped ]; do n=$((n + 1)); if [ $n -gt 120 ]; then echo first-boot bootstrap did not finish in 10 minutes >&2; exit 1; fi; sleep 5; done",
+              "stage=$(mktemp -d /opt/allowance.new.XXXXXX)",
+              "trap \"rm -rf $stage\" EXIT",
+              "echo \($bundle) | base64 -d | tar -xz --no-same-owner -C \"$stage\"",
+              "\"$stage/deploy.sh\" \($image | @sh)",
               "install -m 0644 /opt/allowance/allowance.service /etc/systemd/system/allowance.service",
               "systemctl daemon-reload",
               "systemctl enable allowance",
-              "/opt/allowance/deploy.sh \($image)"
+              "systemctl is-active --quiet allowance || systemctl start allowance"
             ]}')
           id=$(aws ssm send-command --document-name AWS-RunShellScript --instance-ids "$INSTANCE_ID" \
             --comment "deploy $GITHUB_SHA" --parameters "$params" --query Command.CommandId --output text)
+          echo "id=$id" >>"$GITHUB_OUTPUT"
           echo "SSM command $id: deploy $IMAGE"
+
+      - id: wait
+        name: Wait for the deploy
+        timeout-minutes: 32
+        env:
+          ID: ${{ steps.send.outputs.id }}
+        run: |
           # The CLI waiter gives up after 100 seconds; a deploy can take longer.
-          for _ in $(seq 180); do
+          status=Pending
+          for _ in $(seq 372); do
             sleep 5
-            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" \
-              --query Status --output text 2>/dev/null || echo Pending)
+            if ! out=$(aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>&1); then
+              case $out in *InvocationDoesNotExist*) continue ;; esac
+              echo "::error::$out"
+              exit 1
+            fi
+            status=$out
             case $status in Pending | InProgress | Delayed) ;; *) break ;; esac
           done
-          aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" \
+          aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE_ID" \
             --query '[StandardOutputContent, StandardErrorContent]' --output text
           echo "SSM status: $status"
           [ "$status" = Success ]
 
-      - name: Check https://$DOMAIN/healthz
+      # A cancelled or timed-out job would otherwise leave deploy.sh running on the instance.
+      - name: Cancel the SSM command
+        if: always() && steps.send.outputs.id != '' && steps.wait.outcome != 'success'
+        env:
+          ID: ${{ steps.send.outputs.id }}
+        run: aws ssm cancel-command --command-id "$ID" || true
+
+      - name: Check https://$DOMAIN/readyz
         run: |
           domain=$(aws ssm get-parameter --name /allowance/prod/DOMAIN --query Parameter.Value --output text)
-          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "https://$domain/healthz"
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "https://$domain/readyz"
