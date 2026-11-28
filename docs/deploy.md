@@ -84,7 +84,20 @@ terraform init
 terraform apply -target=aws_budgets_budget.monthly
 ```
 
-The budget emails `budget_email` at 50%, 80% and 100% of actual spend and at 100% of forecast spend. The default limit is 20 USD a month; set `monthly_budget_usd` to change it. Budgets can take a day to show the first cost.
+The budget emails `budget_email` at 80% and 100% of actual spend and at 100% of forecast spend. The default limit is 30 USD a month; set `monthly_budget_usd` to change it. Budgets can take a day to show the first cost. The budget leaves out credits, so it tracks the real spend even while a new account's sign-up credits (100 USD, up to 200, for 6 months) pay for it.
+
+The stack's baseline, at us-east-1 on-demand prices, is about 18 USD a month, 60% of the budget:
+
+| Item | Price | Month (730 h) |
+| --- | --- | --- |
+| t4g.small | 0.0168 USD/h | 12.26 |
+| Public IPv4 for the Elastic IP | 0.005 USD/h | 3.65 |
+| 20 GB gp3 root volume | 0.08 USD/GB-month | 1.60 |
+| 4 GB gp3 data volume | 0.08 USD/GB-month | 0.32 |
+| Daily data snapshots, 7 kept | 0.05 USD/GB-month, at most 4 GB | under 0.20 |
+| ECR, Budgets, SSM Standard parameters, the `aws/ssm` key | | about 0 |
+
+AWS offers t4g.small free for 750 hours a month until 31 December 2026, which takes 12.26 off while it lasts. The instance runs in standard credit mode, so sustained load throttles it to its 20% baseline instead of billing surplus credits at 0.04 USD per vCPU-hour.
 
 ### 3. Create the secrets by hand
 
@@ -94,11 +107,13 @@ Terraform never sees these values. Each parameter under `/allowance/prod/` becom
 put() { printf '%s: ' "$1"; read -rs v; echo; aws ssm put-parameter --type SecureString --name "/allowance/prod/$1" --value "$v" --overwrite; }
 put OPENAI_API_KEY
 put GATEWAY_APP_KEYS     # app:key,app:key; every app needs an entry in deploy/prod/policy.yaml
-put DATABASE_URL         # Supabase connection string with ?sslmode=require
+put DATABASE_URL         # Supabase session pooler string with ?sslmode=require (see below)
 # put ANTHROPIC_API_KEY, put GEMINI_API_KEY: only if the policy routes to them
 ```
 
-Do not create `/allowance/prod/DOMAIN`. Terraform owns it.
+Use the session pooler's connection string from the Supabase dashboard's Connect dialog (`postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require`). The direct host `db.<project-ref>.supabase.co` is IPv6-only unless the project buys the IPv4 add-on, and the instance has no IPv6. A wrong string doesn't stop the gateway, which buffers ledger rows, but the deploy's readiness check fails and the deploy rolls back.
+
+Do not create `/allowance/prod/DOMAIN` or `/allowance/prod/ACME_EMAIL`. Terraform owns them as String parameters. `ACME_EMAIL` is `acme_email`, or `budget_email` when that is empty.
 
 Apply the migrations to Supabase now (see [Migrations](#migrations)).
 
@@ -111,10 +126,24 @@ terraform output
 
 `terraform output` prints the Elastic IP, the domain, the instance ID, the ECR repository URL and the deploy role ARN. The deploy workflow needs the last three.
 
-The instance has no SSH key and no port 22. Open a shell with `aws ssm start-session --target <instance-id>` (install the Session Manager plugin for the CLI first). The first boot installs Docker and the Compose plugin; the first deploy installs everything else.
+If the account already has a `token.actions.githubusercontent.com` OIDC provider, apply fails with `EntityAlreadyExists`. Set `github_oidc_provider_arn` to its ARN instead, and Terraform reuses it.
+
+The instance has no SSH key and no port 22. Open a shell with `aws ssm start-session --target <instance-id>` (install the Session Manager plugin for the CLI first). The first boot writes the CLI's region, installs Docker and the Compose plugin with retries, formats the data volume if it is new, mounts it at `/var/lib/allowance`, and last writes `/var/local/allowance-bootstrapped`. The deploy waits up to 10 minutes for that file. If it never appears, read `/var/log/cloud-init-output.log`. The first deploy installs everything else.
+
+The instance's role can read every String parameter in the account, because the `AmazonSSMManagedInstanceCore` policy grants `ssm:GetParameter` on `*`. SecureStrings outside `/allowance/prod/` stay sealed, since its KMS grant covers that path only. Keep this account for allowance alone.
+
+### Keeping the budget counters
+
+Redis's counters and Caddy's certificates live on a separate encrypted 4 GB gp3 volume. Data Lifecycle Manager snapshots it every day at 03:00 UTC and keeps 7 snapshots. The instance and the volume both have `prevent_destroy`, and the instance has termination protection, so a plan that would replace either fails instead. The instance also ignores changes to its AMI, user data and subnet.
+
+To replace the instance on purpose, remove its `prevent_destroy`, set `disable_api_termination = false` and apply, then `terraform apply -replace=aws_instance.gateway`. The new instance attaches the same data volume and keeps its filesystem. To restore a snapshot, create a volume from it in the same availability zone, stop allowance, swap the attachment, and start it again.
 
 ### The domain
 
 With `domain` unset, the gateway's name is `<elastic-ip>.sslip.io`, such as `203.0.113.7.sslip.io`. sslip.io is a public DNS service that resolves that name to the IP in it, so it needs no DNS setup. Terraform writes the name to the SSM parameter `/allowance/prod/DOMAIN`, where the instance and the deploy workflow read it. Nothing needs editing by hand.
 
-Caddy asks Let's Encrypt for a certificate when it first starts with that name, so the first HTTPS request after the first deploy can wait several seconds or fail once. Let's Encrypt rate-limits certificates per registered domain. If issuance keeps failing, as `docker compose logs caddy` shows, or when you have a real domain, set `domain` in `terraform.tfvars`, point its DNS A record at the Elastic IP, run `terraform apply`, then deploy again or run `systemctl restart allowance` on the instance.
+Caddy asks Let's Encrypt for a certificate when it first starts with that name, so the first HTTPS request after the first deploy can wait several seconds or fail once. Let's Encrypt allows 50 new certificates per registered domain every 7 days, counted across all its users, and the registered domain comes from the Public Suffix List. sslip.io isn't on that list, so every sslip.io user shares one count, and Let's Encrypt may refuse the order. Caddy then tries ZeroSSL, using `ACME_EMAIL` for the account, and after that retries both with backoff, at most a day apart, for up to 30 days. Renewals don't count against the shared limit. The deploy's final HTTPS check fails while no certificate exists, but the gateway itself is up.
+
+To see what happened, run `docker compose logs caddy` on the instance. To retry at once, run `docker compose restart caddy`. If neither CA issues, set `domain` in `terraform.tfvars` to a name you own, point its DNS A record at the Elastic IP, run `terraform apply`, then deploy again or run `systemctl restart allowance` on the instance.
+
+Let's Encrypt also issues certificates for a bare IP address, but only 6-day ones from its `shortlived` profile. Caddy's docs say it serves IP addresses from its local CA unless an issuer is configured, and a Caddy issue reports IP issuance failing in older releases. So the stack doesn't serve on the Elastic IP directly.

@@ -1,5 +1,6 @@
 # Copy to terraform.tfvars (git ignores it) and fill in.
 budget_email = "you@example.com"
-# monthly_budget_usd = 20
+# monthly_budget_usd = 30
+# acme_email = "you@example.com"     # empty uses budget_email
 # domain = "gateway.example.com"   # empty uses <elastic-ip>.sslip.io
 # bench_cidr = "203.0.113.7/32"     # opens the bench ports to this address only
