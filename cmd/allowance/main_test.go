@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abmbodj/allowance/internal/budget"
 	"github.com/abmbodj/allowance/internal/gateway"
 	"github.com/abmbodj/allowance/internal/provider"
 )
@@ -49,6 +50,18 @@ func TestLoadLedgerEnv(t *testing.T) {
 		if _, err := loadLedgerEnv(func(k string) string { return env[k] }, tc.budgets); (err == nil) != tc.ok {
 			t.Errorf("DATABASE_URL=%q budgets=%v: err = %v, want accepted = %v", tc.db, tc.budgets, err, tc.ok)
 		}
+	}
+}
+
+// The production policy ships with every deploy, so a mistake in it must fail here and not
+// on the instance.
+func TestProdPolicyParses(t *testing.T) {
+	data, err := os.ReadFile("../../deploy/prod/policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := budget.ParsePolicy(data); err != nil {
+		t.Fatal(err)
 	}
 }
 
