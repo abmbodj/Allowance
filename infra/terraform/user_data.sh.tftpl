@@ -1,14 +1,41 @@
 #!/bin/sh
-# First boot only. The deploy workflow installs /opt/allowance and allowance.service.
+# First boot only. The deploy workflow waits for the marker on the last line, then installs
+# /opt/allowance and allowance.service.
 set -eu
-dnf install -y docker
+mkdir -p /root/.aws
+printf '[default]\nregion = %s\n' "${region}" >/root/.aws/config
+
+retry() {
+	n=0
+	until "$@"; do
+		n=$((n + 1))
+		[ $n -lt 10 ] || return 1
+		sleep 10
+	done
+}
+retry dnf install -y docker
 systemctl enable --now docker
 
 compose=/usr/local/lib/docker/cli-plugins/docker-compose
 mkdir -p "$(dirname "$compose")"
-curl -fsSL -o "$compose" "https://github.com/docker/compose/releases/download/${compose_version}/docker-compose-linux-aarch64"
+retry curl -fsSL -o "$compose" "https://github.com/docker/compose/releases/download/${compose_version}/docker-compose-linux-aarch64"
 echo "${compose_sha256}  $compose" | sha256sum -c -
 chmod 0755 "$compose"
 
-mkdir -p /root/.aws /opt/allowance
-printf '[default]\nregion = %s\n' "${region}" >/root/.aws/config
+# The data volume attaches after the instance starts. Format it only when blkid finds no
+# filesystem (exit 2); any other blkid error stops here, before a mount or the marker.
+dev=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${data_volume}
+n=0
+until [ -e "$dev" ]; do
+	n=$((n + 1))
+	[ $n -lt 60 ] || exit 1
+	sleep 5
+done
+rc=0
+blkid -p "$dev" >/dev/null || rc=$?
+[ $rc -ne 2 ] || mkfs.xfs -L allowance-data "$dev"
+mkdir -p /var/lib/allowance
+grep -q allowance-data /etc/fstab || echo "LABEL=allowance-data /var/lib/allowance xfs defaults,nofail 0 2" >>/etc/fstab
+mount /var/lib/allowance
+mkdir -p /var/lib/allowance/redis /var/lib/allowance/caddy
+touch /var/local/allowance-bootstrapped

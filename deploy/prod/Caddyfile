@@ -1,5 +1,13 @@
-# DOMAIN comes from caddy.env. Only the gateway's API port is proxied, so metrics (9464)
-# and pprof stay off the internet.
+# DOMAIN and ACME_EMAIL come from caddy.env. The email lets Caddy fall back to ZeroSSL when
+# Let's Encrypt refuses an order. HTTP/3 is off because only 443/tcp is open.
+{
+	email {$ACME_EMAIL}
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Only the gateway's API port is proxied, so metrics (9464) and pprof stay off the internet.
 {$DOMAIN} {
 	reverse_proxy gateway:8080
 }
