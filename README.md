@@ -68,6 +68,10 @@ docker compose -f deploy/compose.yaml exec -T postgres psql -U allowance -d allo
 
 The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).
 
+## Deploying
+
+Production is one arm64 EC2 instance running `deploy/prod/` with Docker Compose, created by `infra/terraform/` and deployed by the manual `deploy` workflow. [docs/deploy.md](docs/deploy.md) covers the instance, bootstrapping a new AWS account, the pipeline and rollback.
+
 ## Benchmark
 
 The load test runs the gateway against mock providers that answer after a fixed 50ms, so the numbers measure the gateway's own code. Budgets (Redis) and the ledger (Postgres) stay on, as in production. k6 runs from the `grafana/k6:1.3.0` image, pinned by digest like every image in the bench stack, and every VU is its own end user.
@@ -90,7 +94,7 @@ bench/run.sh <label> edge fallback  # or a subset
 
 The run writes `bench/results/<label>/results.md` and every raw k6 summary next to it. The header records the commit (and whether the tree had uncommitted changes), the gateway image, and the mock settings read from the running container. It needs `sh`, `curl`, `jq` and Docker, plus Go to print the profile. A missing metric or a failed query stops the run. The bench project uses its own name, image tag and ports (gateway 18080, mock 19090, Prometheus 19091), so it runs beside the dev stack.
 
-To run k6 from a separate machine, as the numbers of record should be, start the stack on the gateway host with `BENCH_BIND=0.0.0.0`. That publishes the gateway (with the fixed bench keys), the mock and Prometheus's query API with no authentication, so the instance's security group must admit ports 18080, 19090 and 19091 from the k6 machine's IP only, and SSH from wherever you run the script. Then on the k6 machine:
+To run k6 from a separate machine, as the numbers of record should be, start the stack on the gateway host with `BENCH_BIND=0.0.0.0`. That publishes the gateway (with the fixed bench keys), the mock and Prometheus's query API with no authentication, so the instance's security group must admit ports 18080, 19090 and 19091 from the k6 machine's IP only, and SSH from wherever you run the script. The production instance has no SSH, so [docs/deploy.md](docs/deploy.md#benchmark-on-the-instance) forwards the Docker socket over Session Manager instead. Then on the k6 machine:
 
 ```sh
 GATEWAY_URL=http://<host>:18080 MOCK_URL=http://<host>:19090 PROM_URL=http://<host>:19091 \
