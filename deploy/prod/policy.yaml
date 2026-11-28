@@ -1,0 +1,27 @@
+models:
+  gpt-5.4-mini:
+    input: "0.75"
+    cached_input: "0.075"
+    output: "4.50"
+    # The most tokens one image can cost. Confirm it against OpenAI's image sizing rules for
+    # this model before production: a value that is too low lets an image-heavy user overspend.
+    image_token_cap: 10000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+
+apps:
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 20, per: 1m, burst: 5}
+        daily_cap: "0.05"
+        monthly_cap: "1"
+        completion_tokens: {default: 1024, max: 4096}
+        models: [gpt-5.4-mini]
+      supporter:
+        rate: {requests: 60, per: 1m, burst: 10}
+        daily_cap: "1"
+        monthly_cap: "20"
+        completion_tokens: {default: 2048, max: 16384}
+        models: [gpt-5.4-mini]

@@ -1,0 +1,19 @@
+[Unit]
+Description=allowance gateway stack (docker compose in /opt/allowance)
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/allowance
+ExecStart=/opt/allowance/deploy.sh
+# Stopping here, before docker.service stops, gives the gateway its 60s drain instead of
+# the daemon's shorter shutdown timeout.
+ExecStop=/usr/bin/docker compose stop
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+# DOMAIN comes from caddy.env. Only the gateway's API port is proxied, so metrics (9464)
+# and pprof stay off the internet.
+{$DOMAIN} {
+	reverse_proxy gateway:8080
+}
