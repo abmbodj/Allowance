@@ -103,9 +103,12 @@ live() { (cd "$ALLOWANCE_DIR" && "$@"); }
 cid() { docker inspect -f '{{.Id}}' "allowance-prodtest-$1-1" | cut -c1-12; }
 running() { docker inspect -f '{{.Config.Image}} running={{.State.Running}}' allowance-prodtest-gateway-1; }
 good() { cat "$ALLOWANCE_DIR/.env.good" 2>/dev/null | head -1 || echo "(no .env.good)"; }
+# Caddy serves TLS a moment after it starts, so curl retries. A chat request retried after
+# a 5xx would leave two ledger rows, which check() rejects.
+caddy() { curl -sS -k --retry 20 --retry-delay 1 --retry-all-errors "$@"; }
 chat() {
 	# shellcheck disable=SC2016 # the literal $ is the point; see bin/aws
-	curl -sS -k -o /dev/null -w '%{http_code}' https://localhost:18443/v1/chat/completions \
+	caddy -o /dev/null -w '%{http_code}' https://localhost:18443/v1/chat/completions \
 		-H 'Authorization: Bearer test-$key' -H "X-End-User-ID: $1" \
 		-d '{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}]}'
 }
@@ -133,7 +136,7 @@ private=$(find "$ALLOWANCE_DIR" -maxdepth 1 \( -name gateway.env -o -name caddy.
 echo "env files with mode 0600: $private of 2; .env.good: $(good)"
 [ "$private" -eq 2 ]
 [ "$(good)" = "GATEWAY_IMAGE=$A" ]
-echo "readyz through Caddy: $(curl -sS -k https://localhost:18443/readyz)"
+echo "readyz through Caddy: $(caddy https://localhost:18443/readyz)"
 if docker image inspect "$BAD" >/dev/null 2>&1; then echo "FAIL: the unused bad image was not pruned"; exit 1; fi
 echo "the unused bad image was pruned"
 check user-a
@@ -155,7 +158,7 @@ echo "== config-only deploy: a new Caddyfile header and a new policy reach the r
 sed 's/^\treverse_proxy gateway:8080$/\theader X-Prodtest-Config two\n&/' "$repo/deploy/prod/Caddyfile" >"$work/bundle/Caddyfile"
 sed 's/daily_cap: "0.05"/daily_cap: "0.06"/' "$repo/deploy/prod/policy.yaml" >"$work/bundle/policy.yaml"
 quiet ship "$B"
-header=$(curl -sS -k -o /dev/null -D - https://localhost:18443/healthz | tr -d '\r' | sed -n 's/^x-prodtest-config: //Ip')
+header=$(caddy -o /dev/null -D - https://localhost:18443/healthz | tr -d '\r' | sed -n 's/^x-prodtest-config: //Ip')
 policy=$(docker exec allowance-prodtest-gateway-1 grep -c 'daily_cap: "0.06"' /etc/allowance/policy.yaml || true)
 echo "containers: $after -> $(cid gateway) $(cid caddy) $(cid prometheus); X-Prodtest-Config: $header; new daily_cap lines in the gateway: $policy"
 [ "$header" = two ]
