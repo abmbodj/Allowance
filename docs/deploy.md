@@ -58,3 +58,63 @@ The gateway refuses to start against a schema that lacks a migration it needs. A
 ```sh
 psql "$DATABASE_URL" -f internal/ledger/migrations/0001_requests.sql
 ```
+
+## Bootstrap a new AWS account
+
+`infra/terraform/` creates everything except the secrets. It needs Terraform 1.13 or later and the AWS CLI v2. State stays local in `infra/terraform/terraform.tfstate`, which git ignores. Keep a backup of it: without it Terraform can't manage the resources it made. The state holds no secrets.
+
+### 1. Secure the account
+
+1. Create the AWS account. If sign-up offers a choice of plan, a credit-only free plan can block services. Check that it allows EC2, ECR, Systems Manager and Budgets before you pick it. If the account offers a spending limit, set one.
+2. Turn on MFA for the root user. Use root only for account and billing settings from here on.
+3. In IAM Identity Center, create a user, give it the `AdministratorAccess` permission set on this account, and turn on MFA for it.
+4. Sign in as that user from the CLI and use the profile for every command below:
+
+```sh
+aws configure sso                # name the profile allowance
+export AWS_PROFILE=allowance
+```
+
+### 2. Create the budget first
+
+```sh
+cd infra/terraform
+cp terraform.tfvars.example terraform.tfvars   # set budget_email
+terraform init
+terraform apply -target=aws_budgets_budget.monthly
+```
+
+The budget emails `budget_email` at 50%, 80% and 100% of actual spend and at 100% of forecast spend. The default limit is 20 USD a month; set `monthly_budget_usd` to change it. Budgets can take a day to show the first cost.
+
+### 3. Create the secrets by hand
+
+Terraform never sees these values. Each parameter under `/allowance/prod/` becomes an environment variable of the gateway. `read -rs` keeps the value out of your shell history:
+
+```sh
+put() { printf '%s: ' "$1"; read -rs v; echo; aws ssm put-parameter --type SecureString --name "/allowance/prod/$1" --value "$v" --overwrite; }
+put OPENAI_API_KEY
+put GATEWAY_APP_KEYS     # app:key,app:key; every app needs an entry in deploy/prod/policy.yaml
+put DATABASE_URL         # Supabase connection string with ?sslmode=require
+# put ANTHROPIC_API_KEY, put GEMINI_API_KEY: only if the policy routes to them
+```
+
+Do not create `/allowance/prod/DOMAIN`. Terraform owns it.
+
+Apply the migrations to Supabase now (see [Migrations](#migrations)).
+
+### 4. Apply
+
+```sh
+terraform apply
+terraform output
+```
+
+`terraform output` prints the Elastic IP, the domain, the instance ID, the ECR repository URL and the deploy role ARN. The deploy workflow needs the last three.
+
+The instance has no SSH key and no port 22. Open a shell with `aws ssm start-session --target <instance-id>` (install the Session Manager plugin for the CLI first). The first boot installs Docker and the Compose plugin; the first deploy installs everything else.
+
+### The domain
+
+With `domain` unset, the gateway's name is `<elastic-ip>.sslip.io`, such as `203.0.113.7.sslip.io`. sslip.io is a public DNS service that resolves that name to the IP in it, so it needs no DNS setup. Terraform writes the name to the SSM parameter `/allowance/prod/DOMAIN`, where the instance and the deploy workflow read it. Nothing needs editing by hand.
+
+Caddy asks Let's Encrypt for a certificate when it first starts with that name, so the first HTTPS request after the first deploy can wait several seconds or fail once. Let's Encrypt rate-limits certificates per registered domain. If issuance keeps failing, as `docker compose logs caddy` shows, or when you have a real domain, set `domain` in `terraform.tfvars`, point its DNS A record at the Elastic IP, run `terraform apply`, then deploy again or run `systemctl restart allowance` on the instance.
