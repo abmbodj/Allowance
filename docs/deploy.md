@@ -67,12 +67,13 @@ psql "$DATABASE_URL" -f internal/ledger/migrations/0001_requests.sql
 
 1. Create the AWS account. If sign-up offers a choice of plan, a credit-only free plan can block services. Check that it allows EC2, ECR, Systems Manager and Budgets before you pick it. If the account offers a spending limit, set one.
 2. Turn on MFA for the root user. Use root only for account and billing settings from here on.
-3. In IAM Identity Center, create a user, give it the `AdministratorAccess` permission set on this account, and turn on MFA for it.
-4. Sign in as that user from the CLI and use the profile for every command below:
+3. In IAM, create a user with console access and the `AdministratorAccess` policy, then assign it an MFA device. Don't use IAM Identity Center: giving it access to the account creates an AWS Organization, which moves a free-plan account to the paid plan and ends its sign-up credits at once.
+4. Sign in as that user from the CLI with an AWS CLI v2 recent enough to have `aws login` (`aws login help` works), and use the profile for every command below. `aws login` opens a browser for the console sign-in, so the user needs no access keys. Sign out of a root console session first, or the CLI gets root credentials.
 
 ```sh
-aws configure sso                # name the profile allowance
+aws login --profile allowance    # sign in as the IAM user, not root
 export AWS_PROFILE=allowance
+aws sts get-caller-identity --query Arn --output text   # ends in :user/<name>
 ```
 
 ### 2. Create the budget first
@@ -167,13 +168,13 @@ The repository is private and owned by a user account. GitHub offers required re
 | Claim | Value |
 | --- | --- |
 | `aud` | `sts.amazonaws.com` |
-| `sub` | `repo:abmbodj@93449335/allowance@1461678353:ref:refs/heads/main` |
+| `sub` | `repo:abmbodj@93449335/Allowance@1461678353:ref:refs/heads/main` |
 | `workflow` | `deploy` |
 | `actor_id` | `93449335`, the repository owner |
 
 This repository was created after 15 July 2026, so GitHub puts the owner and repository IDs in `sub`. A job with no environment has its ref there. So only the `deploy` workflow on `main`, started by the owner, gets credentials. A run from another branch, or one a collaborator starts, is refused. Starting a workflow needs write access, and changing `main` needs a push to it. Protect `main` if the plan allows it.
 
-No OIDC subject customization is needed. Check the prefix once with `gh api repos/abmbodj/allowance/actions/oidc/customization/sub`, which should print `"use_default":true` and `"sub_claim_prefix":"repo:abmbodj@93449335/allowance@1461678353"`. If someone later customizes the subject, update `github_oidc_sub_prefix` and the trust policy to match.
+No OIDC subject customization is needed. Check the prefix once with `gh api repos/abmbodj/allowance/actions/oidc/customization/sub`, which should print `"use_default":true` and `"sub_claim_prefix":"repo:abmbodj@93449335/Allowance@1461678353"`. If someone later customizes the subject, update `github_oidc_sub_prefix` and the trust policy to match.
 
 ### Set up GitHub once
 

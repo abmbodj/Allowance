@@ -36,7 +36,7 @@ variable "monthly_budget_usd" {
 variable "github_oidc_sub_prefix" {
   description = "The repository part of the sub claim in this repository's GitHub OIDC tokens: sub_claim_prefix from GET repos/OWNER/REPO/actions/oidc/customization/sub."
   type        = string
-  default     = "repo:abmbodj@93449335/allowance@1461678353"
+  default     = "repo:abmbodj@93449335/Allowance@1461678353"
 }
 
 variable "github_deployer_id" {
