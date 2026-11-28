@@ -57,6 +57,14 @@ func New(cfg Config) *Budget {
 	return b
 }
 
+// Ping makes one round trip to Redis. A nil *Budget, which means budgets are off, answers nil.
+func (b *Budget) Ping(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	return reserveScript.Exists(ctx, b.rdb).Err()
+}
+
 // Account is one end user of one app. M1 guarantees User has no ':', '{' or '}'.
 type Account struct{ App, User string }
 
