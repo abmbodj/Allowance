@@ -9,6 +9,24 @@ models:
     image_token_cap: 12000
     segment_overhead_tokens: 4
     base_overhead_tokens: 3
+  # Locy's chat model. Rates checked 2026-11-28.
+  gpt-4.1-mini:
+    input: "0.40"
+    cached_input: "0.10"
+    output: "1.60"
+    # OpenAI's image docs: at most 6,144 patches, billed at 1.62 tokens each.
+    image_token_cap: 9954
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+  # Locy's fallback, photo and utility model.
+  gpt-4o-mini:
+    input: "0.15"
+    cached_input: "0.075"
+    output: "0.60"
+    # High detail tiles: 2,833 base plus 5,667 per 512px tile, at most 8 tiles.
+    image_token_cap: 48169
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
 
 apps:
   riven:
@@ -32,3 +50,27 @@ apps:
         monthly_cap: "4"
         completion_tokens: {default: 2048, max: 8192}
         models: [gpt-5.4-mini]
+
+  # Locy's companion chat, sized from its last 30 days (2026-10-29 to 2026-11-28):
+  # $6.22 over 4,192 messages from 823 users. The heaviest free user spent $0.097 in a
+  # day and $0.19 in a month; the heaviest Plus user $0.11 and $0.15. One message makes
+  # 2 to 4 model calls.
+  locy:
+    default_tier: free
+    tiers:
+      # About 2.5 times the heaviest free day and month seen, so they only stop abuse.
+      free:
+        rate: {requests: 30, per: 1m, burst: 10}
+        daily_cap: "0.25"
+        monthly_cap: "0.50"
+        # Locy asks for 2048. The gateway lowers larger requests to the max.
+        completion_tokens: {default: 1024, max: 2048}
+        models: [gpt-4.1-mini, gpt-4o-mini]
+      # The daily cap covers Locy's own 100-message limit. The monthly cap is 20 times
+      # the heaviest Plus month and stays under the cheapest plan after the store's cut.
+      plus:
+        rate: {requests: 30, per: 1m, burst: 10}
+        daily_cap: "1"
+        monthly_cap: "3"
+        completion_tokens: {default: 1024, max: 2048}
+        models: [gpt-4.1-mini, gpt-4o-mini]
