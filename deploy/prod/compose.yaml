@@ -1,8 +1,13 @@
 # Production stack on one host: Caddy terminates HTTPS in front of the gateway, with Redis
 # for budgets and Prometheus on loopback. Postgres is external (DATABASE_URL). The host
 # runs it from /opt/allowance through allowance.service and deploy.sh, which write the
-# three generated files: .env (GATEWAY_IMAGE), gateway.env and caddy.env.
+# generated files: .env (the image and config hashes), gateway.env and caddy.env. Redis and
+# Caddy keep their data under DATA_DIR, the instance's separate data volume.
 name: allowance
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
 
 services:
   gateway:
@@ -10,6 +15,10 @@ services:
     restart: unless-stopped
     # Shutdown drains in-flight requests, waits for settles and flushes the ledger, 55s in all.
     stop_grace_period: 60s
+    logging: *logging
+    # A changed hash recreates the container, which then reads the new file. A running
+    # container's single-file bind mount keeps the file that tar replaced.
+    labels: {allowance.config: "${GATEWAY_CONFIG:-}"}
     env_file:
       - path: gateway.env
         format: raw
@@ -32,11 +41,15 @@ services:
   redis:
     image: redis:7.4.12@sha256:2e3eb11462c4e3759e6972678dd051d150ff54b1e60714b3c33b701260172a90
     restart: unless-stopped
+    logging: *logging
     # Budget counters live only here. AOF loses at most one second of charges on a crash, and
     # noeviction refuses writes at maxmemory rather than dropping a counter.
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     volumes:
-      - redis:/data
+      - type: bind
+        source: ${DATA_DIR:-/var/lib/allowance}/redis
+        target: /data
+        bind: {create_host_path: false}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -48,6 +61,8 @@ services:
   caddy:
     image: caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
     restart: unless-stopped
+    logging: *logging
+    labels: {allowance.config: "${CADDY_CONFIG:-}"}
     env_file:
       - path: caddy.env
         format: raw
@@ -56,7 +71,12 @@ services:
       - 443:443
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
+      # Certificates and the ACME account. Losing them means reissuing against the
+      # duplicate-certificate limit, so they live on the data volume.
+      - type: bind
+        source: ${DATA_DIR:-/var/lib/allowance}/caddy
+        target: /data
+        bind: {create_host_path: false}
       - caddy-config:/config
     depends_on:
       gateway: {condition: service_healthy}
@@ -64,6 +84,8 @@ services:
   prometheus:
     image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
     restart: unless-stopped
+    logging: *logging
+    labels: {allowance.config: "${PROMETHEUS_CONFIG:-}"}
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -75,7 +97,5 @@ services:
       - 127.0.0.1:9090:9090
 
 volumes:
-  redis:
-  caddy-data:
   caddy-config:
   prometheus:

@@ -1,6 +1,6 @@
 #!/bin/sh
 # render-env.sh writes gateway.env and caddy.env next to itself from the SSM parameters
-# under /allowance/prod/. DOMAIN goes to Caddy and every other parameter to the gateway,
+# under /allowance/prod/. DOMAIN and ACME_EMAIL go to Caddy, every other parameter to the gateway,
 # each named by its last path segment. Both files are complete before they replace the
 # old ones, so a failed read leaves the last good files in place.
 set -eu
@@ -22,10 +22,12 @@ while IFS=$tab read -r name value; do
 		echo "render-env: a parameter under $prefix is not named like an env var, or its value is not one line" >&2
 		exit 1
 		;;
-	DOMAIN) printf 'DOMAIN=%s\n' "$value" >>caddy.env.tmp ;;
+	DOMAIN | ACME_EMAIL) printf '%s=%s\n' "$key" "$value" >>caddy.env.tmp ;;
 	*) printf '%s=%s\n' "$key" "$value" >>gateway.env.tmp ;;
 	esac
 done <params.tmp
-[ -s caddy.env.tmp ] || { echo "render-env: ${prefix}DOMAIN is missing" >&2 && exit 1; }
+for key in DOMAIN ACME_EMAIL; do
+	grep -q "^$key=." caddy.env.tmp || { echo "render-env: $prefix$key is missing" >&2 && exit 1; }
+done
 mv gateway.env.tmp gateway.env
 mv caddy.env.tmp caddy.env
