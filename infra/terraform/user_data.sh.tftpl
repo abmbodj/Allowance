@@ -33,9 +33,9 @@ until [ -e "$dev" ]; do
 done
 rc=0
 blkid -p "$dev" >/dev/null || rc=$?
-[ $rc -ne 2 ] || mkfs.xfs -L allowance-data "$dev"
+[ $rc -ne 2 ] || mkfs.xfs -L allowance "$dev"
 mkdir -p /var/lib/allowance
-grep -q allowance-data /etc/fstab || echo "LABEL=allowance-data /var/lib/allowance xfs defaults,nofail 0 2" >>/etc/fstab
+grep -q "^LABEL=allowance " /etc/fstab || echo "LABEL=allowance /var/lib/allowance xfs defaults,nofail 0 2" >>/etc/fstab
 mount /var/lib/allowance
 mkdir -p /var/lib/allowance/redis /var/lib/allowance/caddy
 touch /var/local/allowance-bootstrapped
