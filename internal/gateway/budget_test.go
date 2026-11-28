@@ -80,8 +80,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// redisURL starts Redis in a container, or uses TEST_REDIS_URL when set, for machines
+// without a working Docker.
 func redisURL(t *testing.T) string {
 	t.Helper()
+	if url := os.Getenv("TEST_REDIS_URL"); url != "" {
+		return url
+	}
 	container.once.Do(func() {
 		ctx := context.Background()
 		container.c, container.err = tcredis.Run(ctx, "redis:7.4")
