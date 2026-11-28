@@ -1,11 +1,12 @@
 models:
   gpt-5.4-mini:
+    # OpenAI's standard rates per million tokens, checked 2026-11-28.
     input: "0.75"
     cached_input: "0.075"
     output: "4.50"
-    # The most tokens one image can cost. Confirm it against OpenAI's image sizing rules for
-    # this model before production: a value that is too low lets an image-heavy user overspend.
-    image_token_cap: 10000
+    # The most tokens one image can cost. OpenAI's image docs for this model cap the
+    # "original" detail level at 10,000 32px patches billed at 1.2 tokens each.
+    image_token_cap: 12000
     segment_overhead_tokens: 4
     base_overhead_tokens: 3
 
@@ -13,15 +14,21 @@ apps:
   riven:
     default_tier: free
     tiers:
+      # Riven allows 10 generations a month. These caps sit about twice above that,
+      # so they only stop runaway usage.
       free:
         rate: {requests: 20, per: 1m, burst: 5}
-        daily_cap: "0.05"
-        monthly_cap: "1"
-        completion_tokens: {default: 1024, max: 4096}
+        daily_cap: "0.50"
+        monthly_cap: "2"
+        # Riven asks for up to 8192 completion tokens. A lower max would cut those
+        # answers short, because the gateway lowers any larger request to the max.
+        completion_tokens: {default: 2048, max: 8192}
         models: [gpt-5.4-mini]
+      # Supporters pay $5.99 a month, about $4.20 after the store's cut. The monthly
+      # cap keeps their AI cost below that.
       supporter:
         rate: {requests: 60, per: 1m, burst: 10}
-        daily_cap: "1"
-        monthly_cap: "20"
-        completion_tokens: {default: 2048, max: 16384}
+        daily_cap: "2"
+        monthly_cap: "4"
+        completion_tokens: {default: 2048, max: 8192}
         models: [gpt-5.4-mini]

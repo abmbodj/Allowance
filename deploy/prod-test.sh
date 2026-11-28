@@ -156,7 +156,7 @@ echo "gateway caddy prometheus containers: $before -> $after"
 
 echo "== config-only deploy: a new Caddyfile header and a new policy reach the running stack"
 sed 's/^\treverse_proxy gateway:8080$/\theader X-Prodtest-Config two\n&/' "$repo/deploy/prod/Caddyfile" >"$work/bundle/Caddyfile"
-sed 's/daily_cap: "0.05"/daily_cap: "0.06"/' "$repo/deploy/prod/policy.yaml" >"$work/bundle/policy.yaml"
+sed 's/daily_cap: "0.50"/daily_cap: "0.06"/' "$repo/deploy/prod/policy.yaml" >"$work/bundle/policy.yaml"
 quiet ship "$B"
 header=$(caddy -o /dev/null -D - https://localhost:18443/healthz | tr -d '\r' | sed -n 's/^x-prodtest-config: //Ip')
 policy=$(docker exec allowance-prodtest-gateway-1 grep -c 'daily_cap: "0.06"' /etc/allowance/policy.yaml || true)
