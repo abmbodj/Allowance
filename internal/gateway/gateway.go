@@ -119,7 +119,24 @@ func New(cfg Config) *Gateway {
 	g.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
+	g.mux.HandleFunc("GET /readyz", g.readyz)
 	return g
+}
+
+// readyz answers 200 only while Redis and the ledger database both answer. /healthz stays
+// a liveness check, so a database outage does not get the gateway restarted.
+func (g *Gateway) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := g.budget.Ping(ctx); err != nil {
+		http.Error(w, "redis unreachable", http.StatusServiceUnavailable)
+		return
+	}
+	if err := g.ledger.Ping(ctx); err != nil {
+		http.Error(w, "ledger database unreachable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Write([]byte("ok\n"))
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.ServeHTTP(w, r) }

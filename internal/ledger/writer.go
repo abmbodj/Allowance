@@ -117,6 +117,15 @@ func (w *Writer) Add(r Row) {
 	}
 }
 
+// Ping runs one statement against the database. A nil *Writer answers nil.
+func (w *Writer) Ping(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	_, err := w.q.Exec(ctx, "select 1")
+	return err
+}
+
 // Close stops intake and flushes what is buffered until ctx ends. Rows still unwritten
 // then are logged as dropped. Call it once.
 func (w *Writer) Close(ctx context.Context) error {
