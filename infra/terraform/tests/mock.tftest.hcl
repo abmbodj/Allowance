@@ -48,7 +48,7 @@ run "defaults" {
   assert {
     condition = jsondecode(aws_iam_role.deploy.assume_role_policy).Statement[0].Condition.StringEquals == {
       "token.actions.githubusercontent.com:aud"      = "sts.amazonaws.com"
-      "token.actions.githubusercontent.com:sub"      = "repo:abmbodj@93449335/allowance@1461678353:ref:refs/heads/main"
+      "token.actions.githubusercontent.com:sub"      = "repo:abmbodj@93449335/Allowance@1461678353:ref:refs/heads/main"
       "token.actions.githubusercontent.com:workflow" = "deploy"
       "token.actions.githubusercontent.com:actor_id" = "93449335"
     }
