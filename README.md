@@ -1,140 +1,195 @@
-# Allowance
+<h1 align="center">Allowance</h1>
 
-Allowance is an LLM gateway that caps each end user's spend by subscription tier. It is an OpenAI-compatible proxy for `POST /v1/chat/completions`. Clients authenticate with an app key and must send `X-End-User-ID`. Before forwarding, it reserves the request's worst-case cost against the user's rate limit and daily and monthly caps in Redis, and after the reply it settles to the cost the provider reported. The design is in [docs/design/m3-budgets.md](docs/design/m3-budgets.md).
+<p align="center">An LLM gateway that gives each end user of your app a spending cap.</p>
 
-## Configuration
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#in-production">In production</a> ·
+  <a href="#documentation">Docs</a>
+</p>
 
-| Variable | Meaning |
-| --- | --- |
-| `OPENAI_BASE_URL` | Upstream origin, default `https://api.openai.com`. |
-| `OPENAI_API_KEY` | Upstream key. Required. |
-| `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | Anthropic origin, default `https://api.anthropic.com`, and key. Configured only when the key is set. Startup fails when the policy prices a model on `provider: anthropic` without it. |
-| `GEMINI_BASE_URL`, `GEMINI_API_KEY` | Gemini origin, default `https://generativelanguage.googleapis.com`, and key. The same rules as Anthropic's. |
-| `GATEWAY_APP_KEYS` | `app:key,app:key`. Required. Every app needs an entry in the policy. |
-| `GATEWAY_ADDR` | Listen address, default `:8080`. |
-| `REDIS_URL` | Redis for budgets, such as `redis://localhost:6379/0`. |
-| `ALLOWANCE_POLICY` | Path to the policy YAML. See [config/policy.example.yaml](config/policy.example.yaml). |
-| `DATABASE_URL` | Postgres for the ledger of every admitted request. Requires budgets. Apply `internal/ledger/migrations/` by hand first. |
-| `METRICS_ADDR` | Prometheus listener, default `:9464`. `off` disables it. |
+Your app has one provider key, and every user spends from it. One heavy free user, a runaway retry loop or a scripted client can spend a month of margin in an afternoon. Allowance sits between your backend and the provider and gives every end user a rate limit plus a daily and a monthly cost cap, set by their subscription tier. A request that could cross a cap is refused before it costs anything.
 
-`REDIS_URL` and `ALLOWANCE_POLICY` go together. With neither set, the gateway forwards requests with no spend limit and logs a warning at startup. With both set, it refuses to start when the policy is invalid, when an app in `GATEWAY_APP_KEYS` has no policy, when Redis is unreachable, or when Redis's `maxmemory-policy` is not `noeviction`. If Redis disables `CONFIG`, the gateway can't check that setting and warns instead.
+It speaks the OpenAI chat completions API, so the integration is a base URL and one header. It serves all of [Locy](#in-production)'s users in production.
 
-Run Redis with AOF `appendfsync everysec`. A crash can lose up to one second of charges.
+## What you get
 
-Apps push tier changes with their app key. `version` must grow per user, for example the billing event time in milliseconds:
+- **Caps that hold under load.** Each request reserves its worst-case cost in Redis before it is forwarded, then settles to what the provider billed. Racing requests from one user across many replicas can't overspend: the edge test sends 100 concurrent clients as one user against a small cap and measures **0** overspend.
+- **Drop-in.** OpenAI-compatible `POST /v1/chat/completions`, streaming included. Send `X-End-User-ID` with each request. Nothing else in the request changes.
+- **Tiers pushed from your billing.** Your Stripe or RevenueCat webhook sends `PUT /v1/end-users/{id}/tier`. Versioned writes mean a replayed or out-of-order event never downgrades anyone.
+- **Failover across providers.** A route like `gpt-5.4-mini → claude-haiku-4-5 → gemini-2.5-flash` moves traffic when a provider fails, with a circuit breaker per provider. Anthropic and Gemini replies are translated back to OpenAI's shape, and each is priced at the model that served it.
+- **A ledger of every request.** One Postgres row per admitted request, with the tokens, the provider's cost, what the user was charged, which provider served it and how long the gateway itself took.
+- **Metrics.** Prometheus counters and histograms for requests, refusals, cost, overhead and breakers, plus a Grafana dashboard for the local stack.
+- **Safe restarts.** On SIGTERM it drains requests, waits for their settles and flushes the ledger, so a deploy doesn't lose charges.
 
-```sh
-curl -X PUT localhost:8080/v1/end-users/u1/tier -H 'Authorization: Bearer riven-key' \
-  -d '{"tier":"supporter","version":1763380000000}'
-# {"applied":true,"tier":"supporter","version":1763380000000}
-```
+## Quick start
 
-## Running locally
+You need Go and Docker. This runs the gateway against a local mock provider, so it spends nothing.
+
+**1. Start Redis and the mock provider.**
 
 ```sh
 docker run -d --name allowance-redis -p 6379:6379 redis:7.4
-MOCK_CHUNKS=10 MOCK_CHUNK_DELAY=200ms go run ./cmd/mockprovider   # :9090; MOCK_DELAY sets time to first byte
+go run ./cmd/mockprovider   # :9090
+```
 
+**2. Start the gateway** with the example policy, whose `free` tier allows $0.05 a day.
+
+```sh
 OPENAI_BASE_URL=http://localhost:9090 OPENAI_API_KEY=sk-test GATEWAY_APP_KEYS=riven:riven-key \
 REDIS_URL=redis://localhost:6379 ALLOWANCE_POLICY=config/policy.example.yaml go run ./cmd/allowance
+```
 
+**3. Send a request as an end user.**
+
+```sh
 curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer riven-key' -H 'X-End-User-ID: u1' \
   -d '{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-Test with `go test -race ./...`. The budget, gateway and ledger tests start Redis and Postgres with testcontainers, so they need Docker.
+Against a real provider, point `OPENAI_BASE_URL` at it (the default is OpenAI) and set your own key. [Development](docs/development.md) has the full local stack with Postgres, Prometheus, Grafana and one mock per provider.
 
-## Local stack with the ledger and Grafana
+## How it works
 
-```sh
-docker compose -f deploy/compose.yaml up -d --build --remove-orphans
-go run ./cmd/loadgen        # prints per-tier agreement of ledger, Prometheus and its own tally
-open http://localhost:3000/d/allowance   # admin / admin
+```mermaid
+sequenceDiagram
+    participant App as Your backend
+    participant GW as Allowance
+    participant R as Redis
+    participant P as Provider
+    participant L as Ledger (Postgres)
+    App->>GW: chat completion + X-End-User-ID
+    GW->>R: reserve the worst case (rate, day, month)
+    alt it could cross a cap
+        R-->>GW: refused
+        GW-->>App: 429 daily_budget_exceeded
+    else room left
+        R-->>GW: hold
+        GW->>P: forward, max tokens clamped to the tier
+        P-->>GW: stream + usage
+        GW-->>App: stream, unchanged
+        GW->>R: settle to the real cost
+        GW->>L: one row per request
+    end
 ```
 
-The stack runs one mock container per provider: `mock-openai`, `mock-anthropic` and `mock-gemini`. `deploy/policy.yaml` routes `gpt-5.4-mini` to OpenAI, then Anthropic, then Gemini. `--remove-orphans` removes the single `mockprovider` container from older checkouts.
+1. **Admit.** The gateway prices the request's worst case: its input tokens, images included, plus the tier's maximum completion tokens. A Lua script in Redis checks the user's rate limit and both caps and reserves that amount in one atomic step.
+2. **Forward.** It clamps `max_completion_tokens` to the tier, asks for usage in the stream, and sends the request along the model's route. If the provider fails before replying, the next one in the route takes it.
+3. **Settle.** When the usage arrives, the hold is replaced by the actual cost. If the client hangs up, the gateway keeps reading to the usage chunk, so the user is still charged what the provider billed. A hold that never settles, for example after a crash, expires charged in full, so an error never gives a user free spend.
 
-`deploy/outage.sh` runs loadgen for two minutes, kills `mock-openai` at 20s and starts it again at 60s. Requests move to Anthropic, and OpenAI's breaker opens. Its probes fail at about 30s and 50s as the cooldown doubles, and the probe at about 90s closes it. Loadgen prints the success ratio of admitted requests and the count served by each model. It still fails unless the ledger, Prometheus and its own tally agree per tier. Requests that failed at the kill are counted as admitted but not priced, since loadgen saw no usage for them, unless the body broke after its usage chunk, which the gateway charged. The run also fails when fewer than 95% of admitted requests were served (`-min-success 0.95`), and any exit, Ctrl-C included, starts `mock-openai` again.
+Refusals use OpenAI's error shape, so existing client code already handles them:
 
-On SIGTERM the gateway drains requests (up to 30s), waits for their settles (15s) and flushes the ledger (10s), 55s in all. Give the process a stop grace period of at least 60s wherever you run it: `deploy/compose.yaml` sets `stop_grace_period: 60s`, and Kubernetes needs `terminationGracePeriodSeconds: 60`. The 10s Docker and 30s Kubernetes defaults kill it mid-drain, and the holds still open expire charged in full.
-
-Postgres applies the migrations only to an empty volume. After pulling a new migration, apply it to the running stack before rebuilding the gateway, which refuses a schema without it:
-
-```sh
-docker compose -f deploy/compose.yaml exec -T postgres psql -U allowance -d allowance < internal/ledger/migrations/0003_routes.sql
-```
-
-0003 is safe to apply while the old gateway runs: its rows still land, with provider `openai` and a null route. Its two backfill updates rewrite every existing row in one statement each. On a large table, skip them and run them in batches afterward, for example `update allowance.requests set route = model where id in (select id from allowance.requests where route is null limit 10000)` until it updates nothing, and the same for `cache_write_input_tokens`.
-
-The ledger design is in [docs/design/m4-ledger.md](docs/design/m4-ledger.md).
-
-## Deploying
-
-Production is one arm64 EC2 instance running `deploy/prod/` with Docker Compose, created by `infra/terraform/` and deployed by the manual `deploy` workflow. [docs/deploy.md](docs/deploy.md) covers the instance, bootstrapping a new AWS account, the pipeline and rollback.
-
-## Benchmark
-
-The load test runs the gateway against mock providers that answer after a fixed 50ms, so the numbers measure the gateway's own code. Budgets (Redis) and the ledger (Postgres) stay on, as in production. k6 runs from the `grafana/k6:1.3.0` image, pinned by digest like every image in the bench stack, and every VU is its own end user.
-
-| Number | Scenario | How |
+| Status | `code` | When |
 | --- | --- | --- |
-| Added latency, p50 and p99 | `overhead` | 5 alternating pairs at 100 req/s: k6 straight to the mock, then through the gateway. Added latency is the gateway's k6 percentile minus the direct one. The run also reports the gateway's instrumented processing time, from `allowance_gateway_overhead_seconds` in Prometheus (`pre` is parse, admit and rewrite, `stream` is metering) and from the ledger's per-request `overhead_us`. That time leaves out auth, the body read, the upstream dial and write, and every write and flush to the client, so it is a lower bound on added latency, not a substitute for it. |
-| Sustained requests per second | `sustained` | Steps from 100 to 2000 req/s. Each step runs two 30s tries, each through the gateway and then straight to the mock at the same rate. A step is stable only when both tries pass. A try fails on errors or failed checks above 0.1%, any dropped iteration, any ledger drop or failed settle, or added p99 (gateway p99 minus that direct p99) over 20 ms on the first step, then over 1.5 times the lowest earlier added p99, counted as at least 10 ms. The direct run is the control that shows whether the mock or k6 failed too. The last stable step is the number. |
-| CPU and memory at that load | `sustained` | A 20s idle window gives the CPU floor. Each try reports `process_cpu_seconds_total` and `process_resident_memory_bytes`, CPU above the floor per request, and a mid-step `docker stats` sample. The run fits marginal CPU per request across the idle point and every passing try, then takes a CPU profile in a separate run at the last stable rate. |
-| Budget overspend | `edge` | 100 VUs for 10s as one user whose daily cap fits about twenty requests. The cap is read from the policy the gateway loaded. Fails unless Redis and the ledger agree, the ledger's provider cost and charge stay within the cap, and every served request has one settled row charged exactly its cost. |
-| Fallback recovery | `fallback` | 100 req/s for 60s. `mock-openai` is killed at 10s and started at 30s. Every time is measured from the Docker daemon's own `kill` and `start` events, on the same clock as the gateway's log timestamps, so the k6 machine's clock does not matter. |
+| 429 | `rate_limited` | Too many requests in the tier's window. |
+| 429 | `daily_budget_exceeded` | The request could cross today's cap. |
+| 429 | `monthly_budget_exceeded` | The request could cross this month's cap. |
+| 403 | `model_not_in_tier` | The tier doesn't include that model. |
+| 400 | `request_exceeds_tier_budget` | The request's worst case is larger than a whole day or month of the tier. |
 
-### Reproduce
+Each 429 carries `Retry-After`: the rate window for `rate_limited`, the next UTC day or month for the caps.
 
-```sh
-docker compose -p allowance-bench -f deploy/bench/compose.yaml up -d --build
-bench/run.sh <label>                # all four scenarios; the local run took 13 minutes
-bench/run.sh <label> edge fallback  # or a subset
+The designs are in [docs/design](docs/design): [budgets](docs/design/m3-budgets.md), [the ledger](docs/design/m4-ledger.md) and [providers and routes](docs/design/m2-providers.md).
+
+## Connect your app
+
+Send each user's requests with your app key and their ID:
+
+```ts
+const res = await fetch(`${GATEWAY_URL}/v1/chat/completions`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${APP_KEY}`, "X-End-User-ID": user.id, "Content-Type": "application/json" },
+  body: JSON.stringify({ model: "gpt-5.4-mini", messages, stream: true }),
+});
 ```
 
-The run writes `bench/results/<label>/results.md` and every raw k6 summary next to it. The header records the commit (and whether the tree had uncommitted changes), the gateway image, and the mock settings read from the running container. It needs `sh`, `curl`, `jq` and Docker, plus Go to print the profile. A missing metric or a failed query stops the run. The bench project uses its own name, image tag and ports (gateway 18080, mock 19090, Prometheus 19091), so it runs beside the dev stack.
-
-To run k6 from a separate machine, as the numbers of record should be, start the stack on the gateway host with `BENCH_BIND=0.0.0.0`. That publishes the gateway (with the fixed bench keys), the mock and Prometheus's query API with no authentication, so the instance's security group must admit ports 18080, 19090 and 19091 from the k6 machine's IP only, and SSH from wherever you run the script. The production instance has no SSH, so [docs/deploy.md](docs/deploy.md#benchmark-on-the-instance) forwards the Docker socket over Session Manager instead. Then on the k6 machine:
+When a user's subscription changes, push their tier. `version` must grow for each user. The billing event's time in milliseconds works:
 
 ```sh
-GATEWAY_URL=http://<host>:18080 MOCK_URL=http://<host>:19090 PROM_URL=http://<host>:19091 \
-GATEWAY_DOCKER_HOST=ssh://<user>@<host> bench/run.sh ec2-<instance-type>
+curl -X PUT $GATEWAY_URL/v1/end-users/u1/tier -H 'Authorization: Bearer riven-key' \
+  -d '{"tier":"supporter","version":1763380000000}'
+# {"applied":true,"tier":"supporter","version":1763380000000}
 ```
 
-`GATEWAY_DOCKER_HOST` is where the script sends every `docker` command for the gateway host: logs, events, `kill`, `start`, `exec` into Redis and Postgres, and `docker stats`. It uses Docker's own SSH transport, so the `<user>` must be able to run `docker` on the host without sudo. k6 itself runs on the local Docker.
+A user with no pushed tier gets the app's `default_tier`. Tiers, caps, models and routes live in one policy file:
 
-### Results
+```yaml
+routes:
+  gpt-5.4-mini: [gpt-5.4-mini, claude-haiku-4-5, gemini-2.5-flash]
 
-**EC2 (numbers of record): not run yet.** They come from the instance type deployed in milestone 6, with k6 on a separate machine in the same region.
+apps:
+  riven:
+    default_tier: free
+    tiers:
+      free:
+        rate: {requests: 20, per: 1m, burst: 5}
+        daily_cap: "0.05"     # dollars
+        monthly_cap: "1"
+        completion_tokens: {default: 1024, max: 4096}
+        models: [gpt-5.4-mini]
+```
 
-| Number | EC2 `<instance type>` |
+[Configuration](docs/configuration.md) lists every setting and what the gateway checks at startup.
+
+## In production
+
+Allowance has served [Locy](https://locyapp.com), an iOS app with about 4,000 users, since November 2026. Every one of Locy's chat, title, recap and fact-check calls goes through it. The gateway runs on one `t4g.small` instance (2 vCPU, 2 GB, arm64) behind Caddy. Redis is on the instance, and the ledger is in Supabase Postgres.
+
+Locy's backend falls back to calling OpenAI directly if the gateway is unreachable, fails or is slow to start a stream, so a gateway outage costs caps, not chat.
+
+### A week of real traffic
+
+From 2026-11-29 to 2026-12-06, 100% of Locy's users. Every number comes from [`bench/week.sh`](bench/week.sh), which reads the ledger, the instance's Prometheus and Locy's own trace table.
+
+| Number | Result |
 | --- | --- |
-| Added latency p50 / p99 | pending |
-| Sustained req/s (p99 at that rate) | pending |
-| CPU floor / marginal CPU per request / RSS at that rate | pending |
-| Budget overspend | pending |
-| Fallback: kill to breaker open / to first fallback response | pending |
+| Requests / end users | `TBD` / `TBD` |
+| Added latency, p50 / p99 (the gateway's own processing per request) | `TBD` / `TBD` ms |
+| Provider cost per active user, mean / median | $`TBD` / $`TBD` for the week |
+| Total provider cost | $`TBD` |
+| Cap refusals (rate / day / month) | `TBD` / `TBD` / `TBD`, `TBD`% of requests |
+| Fallback rate: calls Locy sent straight to OpenAI because the gateway failed | `TBD`% (`TBD` of `TBD`) |
+| Requests that never settled | `TBD` |
 
-The resume's "Y ms p99 gateway overhead" is the added latency p99 from the EC2 run, with its range across pairs. If that range is wider than the median, quote the p50 instead.
+### Load test on the production instance
 
-**Local, for development only.** Colima VM with 2 vCPU and 2 GB on an Apple M2, shared with other containers, with k6 on the same VM. k6 competes with the gateway for the same two cores, so these numbers overstate latency and understate throughput. Full output: [bench/results/local/results.md](bench/results/local/results.md).
+The gateway against mock providers that answer in a fixed 50 ms, so the numbers measure the gateway's own code, with budgets and the ledger on. k6 runs from a separate machine in the same region. Method and the full local run: [Benchmark](docs/benchmark.md).
 
-| Number | Local result |
+| Number | `t4g.small` |
 | --- | --- |
-| Added latency p50 / p99 (k6 gateway minus direct) | 1.58 / 4.18 ms, median of 5 pairs; p50 range 1.48 to 1.62, p99 range 2.39 to 6.87 |
-| Instrumented processing time p50 / p99, ledger | 0.69 / 4.28 ms, median of 5 pairs; p99 range 3.61 to 5.45 |
-| Instrumented processing time, Prometheus | `pre` 0.56 / 4.51 ms and `stream` 0.13 / 0.96 ms (p50 / p99, bucket-interpolated; separate histograms whose percentiles do not add) |
-| Sustained req/s | 400 req/s, both tries passed with 0 errors and 0 drops; p99 58.95 and 63.57 ms, added p99 1.18 and 7.81 ms. 600 req/s failed its first try on added p99 (17.60 ms over a 15 ms limit) while its direct control passed. |
-| CPU at 400 req/s | 0.19 cores in both tries; idle floor 0.01 cores |
-| Marginal CPU per request | 0.30 ms (least-squares slope over the idle point and the 6 passing tries) |
-| RSS at 400 req/s | 36 to 39 MiB; 32 MiB idle |
-| Budget overspend | 0 nano-dollars: 9,446 requests, 16 served, 9,430 refused at the cap; Redis = ledger charged = ledger cost = 768,000 of 1,000,000 |
-| Fallback recovery | kill to first failed request 10 ms, to breaker open 15 ms, to first fallback response 100 ms (includes the fallback's own 50 ms); 7 of 6,000 requests failed, the ones in flight on the killed mock; restart to breaker closed 9.4 s (the cooldown schedule) |
+| Added latency, p50 / p99 | `TBD` / `TBD` ms |
+| Sustained throughput (p99 at that rate) | `TBD` req/s (`TBD` ms) |
+| CPU per request / RSS at that rate | `TBD` ms / `TBD` MiB |
+| Budget overspend, 100 concurrent clients as one user | `TBD` |
+| Provider killed → breaker open / first fallback response | `TBD` ms / `TBD` ms |
 
-What the local run does and does not show:
+## Documentation
 
-- Added latency is the number to quote. Its p50 was stable across pairs (1.48 to 1.62 ms) and its p99 moved by a factor of three (2.39 to 6.87 ms). The instrumented processing time covers about 0.7 ms of the 1.6 ms p50. The rest is work the gateway does outside the instrumented phases, such as writing and flushing each chunk to the client, plus the extra network hop through Docker.
-- The 600 req/s failure was on added p99, and the direct control at that rate passed, so the mock and k6 kept up. Gateway CPU stayed at 0.20 cores, a tenth of the VM's two cores, so the gateway was not CPU-bound either. This run does not show what limited it, and one failed try at a 15 ms limit is close to this host's noise. Treat 400 req/s as a lower bound for this host.
-- CPU is not linear in rate here. CPU above the idle floor per request fell from 1.57 ms at 100 req/s to 0.46 ms at 400 req/s, and gateway CPU barely moved from 200 to 600 req/s (0.19 to 0.21 cores). The 0.30 ms marginal figure is a least-squares fit over that curve, not a per-request constant, so do not extrapolate capacity from it.
-- The CPU profile at 400 req/s (3.50 s of samples in 20 s): 28% is syscalls, mostly writes, and `relay` with its per-chunk flush is 20%. The Redis reserve and settle scripts (`EvalSha`) are 11%, the Go scheduler's `findRunnable` 13%, allocation 10%, and JSON decoding about 7%.
-- In-flight requests on a provider that dies fail with a 504, because the gateway does not resend a request the provider may have received. Requests that start after the breaker opens go to the fallback.
+- [Configuration](docs/configuration.md): environment variables, startup checks and Redis durability
+- [Development](docs/development.md): the local stack, the outage drill, shutdown and migrations
+- [Deploying](docs/deploy.md): the EC2 instance, a new AWS account, the deploy workflow and rollback
+- [Benchmark](docs/benchmark.md): what each scenario measures, how to run it, and the local results
+- Design: [providers and routes](docs/design/m2-providers.md), [budgets](docs/design/m3-budgets.md), [the ledger](docs/design/m4-ledger.md)
+
+## Repository
+
+```text
+cmd/
+  allowance/       the gateway
+  mockprovider/    OpenAI, Anthropic and Gemini mocks for tests and the bench
+  loadgen/         load generator that checks the ledger, Prometheus and its own tally agree
+internal/
+  gateway/         HTTP handlers, routing, streaming and metering
+  budget/          the policy, pricing and the Redis Lua scripts
+  provider/        one adapter per provider: OpenAI, Anthropic and Gemini
+  openai/          reads and rewrites requests, meters responses
+  breaker/         per-provider circuit breaker
+  ledger/          batched Postgres writes and migrations
+config/            example policy
+deploy/            local stack, bench stack and production compose files
+infra/terraform/   the AWS instance and its IAM
+bench/             k6 scenarios, run.sh and week.sh
+```
+
+Run the tests with `go test -race ./...`. The budget, gateway and ledger tests start Redis and Postgres with testcontainers, so they need Docker.
