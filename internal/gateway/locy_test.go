@@ -116,7 +116,25 @@ func (u locyUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	event("[DONE]")
 }
 
+// locyLuna is the same request as Locy sends it to the gpt-6 generation, which rejects
+// max_tokens and rejects tools unless reasoning is off.
+var locyLuna = strings.NewReplacer("gpt-4.1-mini", "gpt-6-luna", "gpt-4o-mini", "gpt-5.6-luna",
+	`"max_tokens":`, `"reasoning_effort":"none","max_completion_tokens":`)
+
 func TestLocyRequestShapes(t *testing.T) {
+	shapes := locyShapes
+	for _, shape := range locyShapes {
+		old := shape.check
+		shape.name += ", gpt-6 generation"
+		shape.body = locyLuna.Replace(shape.body)
+		shape.check = func(t *testing.T, sent map[string]any) {
+			if model, _ := sent["model"].(string); sent["reasoning_effort"] != "none" || sent["max_tokens"] != nil || !strings.HasSuffix(model, "-luna") {
+				t.Errorf("model, reasoning_effort or max_tokens wrong: %v", sent)
+			}
+			old(t, sent)
+		}
+		shapes = append(shapes, shape)
+	}
 	data, err := os.ReadFile("../../deploy/prod/policy.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +150,7 @@ func TestLocyRequestShapes(t *testing.T) {
 	cfg.Budget = budget.New(budget.Config{Redis: rdb, Policy: policy})
 	gw := serve(t, gateway.New(cfg))
 
-	for _, shape := range locyShapes {
+	for _, shape := range shapes {
 		t.Run(shape.name, func(t *testing.T) {
 			user := map[string]string{"Authorization": "Bearer locy-app-secret", "X-End-User-ID": fmt.Sprintf("locy%d", time.Now().UnixNano())}
 			resp := post(t, context.Background(), gw, shape.body, user)

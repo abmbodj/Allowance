@@ -9,7 +9,31 @@ models:
     image_token_cap: 12000
     segment_overhead_tokens: 4
     base_overhead_tokens: 3
-  # Locy's chat model. Rates checked 2026-11-28.
+  # Locy's model for chat, photos and utility calls. Rates checked 2026-12-22. They are
+  # the short-context rates: OpenAI doubles input prices above 272,000 input tokens, far
+  # past Locy's prompts.
+  gpt-6-luna:
+    input: "0.10"
+    cached_input: "0.01"
+    # Writes with the default 30 minute lifetime.
+    cache_write_input: "0.125"
+    output: "0.50"
+    # The API rejects images over 30,000 32px patches, and bills 1.2 tokens a patch.
+    # OpenAI documents this for gpt-5.6-luna; gpt-6-luna billed the same when measured.
+    image_token_cap: 36000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+  # Locy's fallback model.
+  gpt-5.6-luna:
+    input: "0.20"
+    cached_input: "0.02"
+    cache_write_input: "0.25"
+    output: "1.20"
+    image_token_cap: 36000
+    segment_overhead_tokens: 4
+    base_overhead_tokens: 3
+  # Locy's models until it moves to gpt-6-luna. OpenAI shuts both down on 2027-01-14.
+  # Rates checked 2026-11-28.
   gpt-4.1-mini:
     input: "0.40"
     cached_input: "0.10"
@@ -18,7 +42,6 @@ models:
     image_token_cap: 9954
     segment_overhead_tokens: 4
     base_overhead_tokens: 3
-  # Locy's fallback, photo and utility model.
   gpt-4o-mini:
     input: "0.15"
     cached_input: "0.075"
@@ -65,7 +88,7 @@ apps:
         monthly_cap: "0.50"
         # Locy asks for 2048. The gateway lowers larger requests to the max.
         completion_tokens: {default: 1024, max: 2048}
-        models: [gpt-4.1-mini, gpt-4o-mini]
+        models: [gpt-6-luna, gpt-5.6-luna, gpt-4.1-mini, gpt-4o-mini]
       # The daily cap covers Locy's own 100-message limit. The monthly cap is 20 times
       # the heaviest Plus month and stays under the cheapest plan after the store's cut.
       plus:
@@ -73,4 +96,4 @@ apps:
         daily_cap: "1"
         monthly_cap: "3"
         completion_tokens: {default: 1024, max: 2048}
-        models: [gpt-4.1-mini, gpt-4o-mini]
+        models: [gpt-6-luna, gpt-5.6-luna, gpt-4.1-mini, gpt-4o-mini]

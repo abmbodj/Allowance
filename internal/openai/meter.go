@@ -143,7 +143,8 @@ type wireUsage struct {
 	PromptTokens        *int64 `json:"prompt_tokens"`
 	CompletionTokens    *int64 `json:"completion_tokens"`
 	PromptTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens     int64 `json:"cached_tokens"`
+		CacheWriteTokens int64 `json:"cache_write_tokens"`
 	} `json:"prompt_tokens_details"`
 }
 
@@ -153,13 +154,13 @@ func (u wireUsage) counts() (budget.Usage, bool) {
 	if u.PromptTokens == nil || u.CompletionTokens == nil {
 		return budget.Usage{}, false
 	}
-	var cached int64
+	var cached, write int64
 	if u.PromptTokensDetails != nil {
-		cached = u.PromptTokensDetails.CachedTokens
+		cached, write = u.PromptTokensDetails.CachedTokens, u.PromptTokensDetails.CacheWriteTokens
 	}
 	prompt, out := *u.PromptTokens, *u.CompletionTokens
-	if prompt < 0 || out < 0 || cached < 0 || cached > prompt {
+	if prompt < 0 || out < 0 || cached < 0 || write < 0 || cached > prompt || write > prompt-cached {
 		return budget.Usage{}, false
 	}
-	return budget.Usage{Input: prompt - cached, CachedInput: cached, Output: out}, true
+	return budget.Usage{Input: prompt - cached - write, CachedInput: cached, CacheWriteInput: write, Output: out}, true
 }

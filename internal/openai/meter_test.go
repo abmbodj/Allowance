@@ -85,3 +85,25 @@ func TestMeter_NonStream(t *testing.T) {
 		}
 	}
 }
+
+// Models from gpt-5.6 on bill cache writes above the input rate and report them inside
+// prompt_tokens.
+func TestMeter_CacheWrites(t *testing.T) {
+	chat := mustParse(t, `{"model":"m","messages":[{"role":"user","content":"x"}]}`)
+	body := func(cached, write string) string {
+		return `{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":` + cached + `,"cache_write_tokens":` + write + `}}}`
+	}
+	m := chat.Meter()
+	feed(m, body("40", "70"), 32<<10)
+	want := budget.Usage{Input: 10, CachedInput: 40, CacheWriteInput: 70, Output: 30}
+	if u, ok := m.Usage(); !ok || u != want {
+		t.Fatalf("usage %+v %v, want %+v", u, ok, want)
+	}
+	for _, bad := range []string{body("40", "81"), body("40", "-1")} {
+		m := chat.Meter()
+		feed(m, bad, 32<<10)
+		if u, ok := m.Usage(); ok {
+			t.Errorf("%s: usage %+v, want none", bad, u)
+		}
+	}
+}
