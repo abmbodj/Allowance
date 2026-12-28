@@ -89,11 +89,11 @@ apps:
         # Locy asks for 2048. The gateway lowers larger requests to the max.
         completion_tokens: {default: 1024, max: 2048}
         models: [gpt-6-luna, gpt-5.6-luna, gpt-4.1-mini, gpt-4o-mini]
-      # The daily cap covers Locy's own 100-message limit. The monthly cap is 20 times
-      # the heaviest Plus month and stays under the cheapest plan after the store's cut.
+      # Both caps leave room for Locy's own limit of 500 messages a day: about $0.0005 a
+      # message on gpt-6-luna, measured 2026-12-28, is $0.25 a day and $7.50 a month.
       plus:
         rate: {requests: 30, per: 1m, burst: 10}
         daily_cap: "1"
-        monthly_cap: "3"
+        monthly_cap: "10"
         completion_tokens: {default: 1024, max: 2048}
         models: [gpt-6-luna, gpt-5.6-luna, gpt-4.1-mini, gpt-4o-mini]
